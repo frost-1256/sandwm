@@ -13,7 +13,9 @@ const ipc_mod = @import("ipc.zig");
 const layer_mod = @import("layer.zig");
 const layout_mod = @import("layout/engine.zig");
 const dwindle_mod = @import("layout/dwindle.zig");
+const floating_mod = @import("layout/floating.zig");
 const master_mod = @import("layout/master.zig");
+const stage_mod = @import("layout/stage.zig");
 const luajit_mod = @import("script/luajit.zig");
 const protocols_mod = @import("protocols.zig");
 const runtime_mod = @import("script/runtime.zig");
@@ -765,7 +767,261 @@ test "7b. Dwindle layout: 1/2/3/4 windows, gaps and rounding" {
     try expectRect(out[1], .{ .x = 499, .y = 0, .width = 500, .height = 600 });
 }
 
-test "7c. Lua custom layout receives area/windows/opts and returned rects are used" {
+test "7c. Stage layout: single window, left strip, and focus swap" {
+    const area = Rect{ .x = 0, .y = 0, .width = 1000, .height = 600 };
+    const opts = LayoutOptions{
+        .gaps_in = 0,
+        .gaps_out = 0,
+        .master_ratio = 0.6,
+        .master_count = 1,
+    };
+    var out: [4]Rect = undefined;
+
+    var one = [_]WindowInfo{.{ .focused = true }};
+    try std.testing.expectEqual(@as(usize, 1), stage_mod.compute(area, &one, opts, out[0..1]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 1000, .height = 600 });
+
+    // Two windows: focus on the first one keeps it on the stage.
+    var two = [_]WindowInfo{ .{ .focused = true }, .{} };
+    try std.testing.expectEqual(@as(usize, 2), stage_mod.compute(area, &two, opts, out[0..2]));
+    // strip = clamp(1000 * (1 - 0.6), 180, 360) = 360
+    try expectRect(out[0], .{ .x = 360, .y = 0, .width = 640, .height = 600 });
+    try expectRect(out[1], .{ .x = 0, .y = 0, .width = 360, .height = 600 });
+
+    // Focus swaps: the previously staged window drops into the strip and the
+    // newly focused window takes the stage (inputs keep their order).
+    var two_swapped = [_]WindowInfo{ .{}, .{ .focused = true } };
+    try std.testing.expectEqual(@as(usize, 2), stage_mod.compute(area, &two_swapped, opts, out[0..2]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 360, .height = 600 });
+    try expectRect(out[1], .{ .x = 360, .y = 0, .width = 640, .height = 600 });
+
+    // Three windows: the two parked windows split the strip vertically.
+    var three = [_]WindowInfo{ .{ .focused = true }, .{}, .{} };
+    try std.testing.expectEqual(@as(usize, 3), stage_mod.compute(area, &three, opts, out[0..3]));
+    try expectRect(out[0], .{ .x = 360, .y = 0, .width = 640, .height = 600 });
+    try expectRect(out[1], .{ .x = 0, .y = 0, .width = 360, .height = 300 });
+    try expectRect(out[2], .{ .x = 0, .y = 300, .width = 360, .height = 300 });
+
+    // Focusing the middle window moves it to the stage and re-stacks the strip
+    // in the original window order.
+    var three_middle = [_]WindowInfo{ .{}, .{ .focused = true }, .{} };
+    try std.testing.expectEqual(@as(usize, 3), stage_mod.compute(area, &three_middle, opts, out[0..3]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 360, .height = 300 });
+    try expectRect(out[1], .{ .x = 360, .y = 0, .width = 640, .height = 600 });
+    try expectRect(out[2], .{ .x = 0, .y = 300, .width = 360, .height = 300 });
+
+    // Default-ish ratio 0.76 -> strip = 240 px on this area.
+    const ratio76 = LayoutOptions{
+        .gaps_in = 0,
+        .gaps_out = 0,
+        .master_ratio = 0.76,
+        .master_count = 1,
+    };
+    try std.testing.expectEqual(@as(usize, 2), stage_mod.compute(area, &two_swapped, ratio76, out[0..2]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 240, .height = 600 });
+    try expectRect(out[1], .{ .x = 240, .y = 0, .width = 760, .height = 600 });
+
+    // No focused window: the first window still takes the stage.
+    var none_focused = [_]WindowInfo{ .{}, .{} };
+    _ = stage_mod.compute(area, &none_focused, ratio76, out[0..2]);
+    try expectRect(out[0], .{ .x = 240, .y = 0, .width = 760, .height = 600 });
+
+    // gaps_out insets the stage/strip; gaps_in separates strip rows.
+    const gapped = LayoutOptions{
+        .gaps_in = 6,
+        .gaps_out = 10,
+        .master_ratio = 0.6,
+        .master_count = 1,
+    };
+    try std.testing.expectEqual(@as(usize, 1), stage_mod.compute(area, &one, gapped, out[0..1]));
+    try expectRect(out[0], .{ .x = 10, .y = 10, .width = 980, .height = 580 });
+
+    try std.testing.expectEqual(@as(usize, 3), stage_mod.compute(area, &three, gapped, out[0..3]));
+    try expectRect(out[0], .{ .x = 376, .y = 10, .width = 614, .height = 580 });
+    try expectRect(out[1], .{ .x = 10, .y = 10, .width = 360, .height = 287 });
+    try expectRect(out[2], .{ .x = 10, .y = 303, .width = 360, .height = 287 });
+
+    // The engine dispatches "stage" as a built-in and forwards focus flags.
+    var cfg = try Config.initEmpty(std.testing.allocator);
+    defer cfg.deinit();
+    const written = layout_mod.compute(&cfg, "stage", area, &three_middle, opts, out[0..3]);
+    try std.testing.expectEqual(@as(usize, 3), written);
+    try expectRect(out[1], .{ .x = 360, .y = 0, .width = 640, .height = 600 });
+
+    // Strip width honours the documented 180..360 px clamp.
+    try std.testing.expectEqual(@as(i32, 360), stage_mod.stripWidth(1920, 0.55));
+    try std.testing.expectEqual(@as(i32, 180), stage_mod.stripWidth(1000, 0.9));
+}
+
+test "7d. Floating layout: cascade placement and saved floating_geo preservation" {
+    const area = Rect{ .x = 0, .y = 0, .width = 1000, .height = 600 };
+    const opts = LayoutOptions{ .gaps_in = 0, .gaps_out = 0 };
+    var out: [3]Rect = undefined;
+
+    const inputs = [_]floating_mod.Input{
+        .{ .geo = null, .natural_width = 400, .natural_height = 300 },
+        .{ .geo = null },
+        .{ .geo = Rect{ .x = 100, .y = 120, .width = 500, .height = 350 } },
+    };
+
+    const result = floating_mod.compute(area, opts, &inputs, 5, out[0..3]);
+    try std.testing.expectEqual(@as(usize, 3), result.written);
+    try std.testing.expectEqual(@as(usize, 2), result.placed);
+    try std.testing.expectEqual(@as(u32, 7), result.next_cascade);
+
+    // Slot 5: 400x300 window -> 32 px cascade step from the top-left.
+    try expectRect(out[0], .{ .x = 160, .y = 0, .width = 400, .height = 300 });
+    // Natural fallback is 65% x 70% of the usable area (650x420 here).
+    try expectRect(out[1], .{ .x = 192, .y = 0, .width = 650, .height = 420 });
+    // Saved geometry is restored verbatim.
+    try expectRect(out[2], .{ .x = 100, .y = 120, .width = 500, .height = 350 });
+
+    // Returning to `floating` after another layout: all geos are preserved and
+    // no cascade slot is consumed.
+    const restored = [_]floating_mod.Input{
+        .{ .geo = out[0] },
+        .{ .geo = out[1] },
+        .{ .geo = out[2] },
+    };
+    const restored_result = floating_mod.compute(area, opts, &restored, 7, out[0..3]);
+    try std.testing.expectEqual(@as(usize, 0), restored_result.placed);
+    try std.testing.expectEqual(@as(u32, 7), restored_result.next_cascade);
+    try expectRect(out[0], .{ .x = 160, .y = 0, .width = 400, .height = 300 });
+    try expectRect(out[1], .{ .x = 192, .y = 0, .width = 650, .height = 420 });
+    try expectRect(out[2], .{ .x = 100, .y = 120, .width = 500, .height = 350 });
+
+    // Cascade wraps back to the first slot when it would leave the area.
+    const wrapped = floating_mod.compute(area, opts, &inputs, 1000, out[0..1]);
+    try std.testing.expectEqual(@as(u32, 1001), wrapped.next_cascade);
+    try std.testing.expect(out[0].x >= area.x and out[0].x + out[0].width <= area.x + area.width);
+    try std.testing.expect(out[0].y >= area.y and out[0].y + out[0].height <= area.y + area.height);
+
+    // Tiny areas clamp to the minimum size instead of overflowing.
+    var tiny_out: [1]Rect = undefined;
+    const tiny = Rect{ .x = 0, .y = 0, .width = 200, .height = 100 };
+    _ = floating_mod.compute(tiny, opts, &.{floating_mod.Input{}}, 0, tiny_out[0..1]);
+    try expectRect(tiny_out[0], .{ .x = 0, .y = 0, .width = 130, .height = 80 });
+}
+
+test "7e. cycle_layout order: dwindle -> stage -> floating -> custom -> dwindle" {
+    const no_custom = [_]config_mod.CustomLayout{};
+
+    try std.testing.expectEqualStrings("stage", layout_mod.nextLayout("dwindle", &no_custom));
+    try std.testing.expectEqualStrings("floating", layout_mod.nextLayout("stage", &no_custom));
+    try std.testing.expectEqualStrings("dwindle", layout_mod.nextLayout("floating", &no_custom));
+    // `master` stays available via set_layout() but is outside the cycle.
+    try std.testing.expectEqualStrings("dwindle", layout_mod.nextLayout("master", &no_custom));
+    try std.testing.expectEqualStrings("dwindle", layout_mod.nextLayout("stale-layout", &no_custom));
+
+    var customs = [_]config_mod.CustomLayout{
+        .{ .name = "centered_master", .callback = .{ .id = 1 } },
+        .{ .name = "monocle", .callback = .{ .id = 2 } },
+    };
+    try std.testing.expectEqualStrings("centered_master", layout_mod.nextLayout("floating", &customs));
+    try std.testing.expectEqualStrings("monocle", layout_mod.nextLayout("centered_master", &customs));
+    try std.testing.expectEqualStrings("dwindle", layout_mod.nextLayout("monocle", &customs));
+
+    try std.testing.expect(layout_mod.isBuiltin("dwindle"));
+    try std.testing.expect(layout_mod.isBuiltin("stage"));
+    try std.testing.expect(layout_mod.isBuiltin("floating"));
+    try std.testing.expect(layout_mod.isBuiltin("master"));
+    try std.testing.expect(!layout_mod.isBuiltin("monocle"));
+}
+
+test "7f. Eight-way resize edge hit testing, cursor names, and button priority" {
+    const w: i32 = 800;
+    const h: i32 = 600;
+    const insets = config_mod.Insets{ .top = 28, .right = 6, .bottom = 6, .left = 6 };
+    const border = decoration_mod.RESIZE_BORDER_PX;
+
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.top_left,
+        decoration_mod.hitTestResizeEdge(2.0, 3.0, w, h, insets, border),
+    );
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.top,
+        decoration_mod.hitTestResizeEdge(400.0, 3.0, w, h, insets, border),
+    );
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.top_right,
+        decoration_mod.hitTestResizeEdge(797.0, 3.0, w, h, insets, border),
+    );
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.left,
+        decoration_mod.hitTestResizeEdge(2.0, 300.0, w, h, insets, border),
+    );
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.right,
+        decoration_mod.hitTestResizeEdge(797.0, 300.0, w, h, insets, border),
+    );
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.bottom_left,
+        decoration_mod.hitTestResizeEdge(2.0, 597.0, w, h, insets, border),
+    );
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.bottom,
+        decoration_mod.hitTestResizeEdge(400.0, 597.0, w, h, insets, border),
+    );
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.bottom_right,
+        decoration_mod.hitTestResizeEdge(797.0, 597.0, w, h, insets, border),
+    );
+
+    // Titlebar area below the top 8 px band is not a resize edge.
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.none,
+        decoration_mod.hitTestResizeEdge(400.0, 20.0, w, h, insets, border),
+    );
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.none,
+        decoration_mod.hitTestResizeEdge(400.0, 300.0, w, h, insets, border),
+    );
+    // Outside the window is never a resize edge.
+    try std.testing.expectEqual(
+        decoration_mod.ResizeEdge.none,
+        decoration_mod.hitTestResizeEdge(-1.0, 300.0, w, h, insets, border),
+    );
+
+    // Every edge maps to the documented xcursor name and wlroots edge bits.
+    try std.testing.expectEqualStrings("top_side", decoration_mod.cursorNameForEdge(.top));
+    try std.testing.expectEqualStrings("bottom_side", decoration_mod.cursorNameForEdge(.bottom));
+    try std.testing.expectEqualStrings("left_side", decoration_mod.cursorNameForEdge(.left));
+    try std.testing.expectEqualStrings("right_side", decoration_mod.cursorNameForEdge(.right));
+    try std.testing.expectEqualStrings("top_left_corner", decoration_mod.cursorNameForEdge(.top_left));
+    try std.testing.expectEqualStrings("top_right_corner", decoration_mod.cursorNameForEdge(.top_right));
+    try std.testing.expectEqualStrings("bottom_left_corner", decoration_mod.cursorNameForEdge(.bottom_left));
+    try std.testing.expectEqualStrings("bottom_right_corner", decoration_mod.cursorNameForEdge(.bottom_right));
+    try std.testing.expectEqualStrings("default", decoration_mod.cursorNameForEdge(.none));
+
+    try std.testing.expectEqual(
+        @as(u32, 1 | 4),
+        decoration_mod.toWlrEdges(.top_left),
+    );
+    try std.testing.expectEqual(@as(u32, 2 | 8), decoration_mod.toWlrEdges(.bottom_right));
+
+    // Caption buttons block edge resizing; drag-only titlebars do not.
+    const button = decoration_mod.HitRegion{
+        .id = "btn_close",
+        .x = 700,
+        .y = 4,
+        .w = 42,
+        .h = 20,
+        .on_click = .{ .id = 7 },
+    };
+    const titlebar = decoration_mod.HitRegion{
+        .id = "titlebar",
+        .x = 0,
+        .y = 0,
+        .w = 800,
+        .h = 28,
+        .drag = true,
+        .on_double_click = .{ .id = 8 },
+    };
+    try std.testing.expect(decoration_mod.regionBlocksResize(button));
+    try std.testing.expect(!decoration_mod.regionBlocksResize(titlebar));
+}
+
+test "7g. Lua custom layout receives area/windows/opts and returned rects are used" {
     var host = MockHost{};
     var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
     defer rt.deinit();
@@ -813,7 +1069,7 @@ test "7c. Lua custom layout receives area/windows/opts and returned rects are us
     try std.testing.expectEqual(@as(usize, 0), host.last_error_log_len);
 }
 
-test "7d. Lua errors and malformed layout results fall back to dwindle safely" {
+test "7h. Lua errors and malformed layout results fall back to dwindle safely" {
     var host = MockHost{};
     var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
     defer rt.deinit();
@@ -878,7 +1134,7 @@ test "7d. Lua errors and malformed layout results fall back to dwindle safely" {
     try std.testing.expect(host.last_error_log_len > 0);
 }
 
-test "7e. Workspace manager keeps layout state independent and clamps ratio/count" {
+test "7i. Workspace manager keeps layout state independent and clamps ratio/count" {
     var manager = try workspace_mod.Manager.init(std.testing.allocator, "dwindle");
     defer manager.deinit();
 
@@ -2487,7 +2743,7 @@ test "19a. sand.register_shader, sand.decoration parsing, and examples/aero7.lua
 }
 
 test "19b. decoration insets evaluation: normal vs fullscreen vs error fallback" {
-    var host = MockHost{};
+    var host = MockHost{ .active_layout = "stage" };
     var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
     defer rt.deinit();
 
@@ -2498,7 +2754,7 @@ test "19b. decoration insets evaluation: normal vs fullscreen vs error fallback"
 
     const normal_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
     try std.testing.expectEqual(
-        config_mod.Insets{ .top = 30, .right = 6, .bottom = 6, .left = 6 },
+        config_mod.Insets{ .top = 28, .right = 6, .bottom = 6, .left = 6 },
         normal_insets,
     );
 
@@ -2519,6 +2775,97 @@ test "19b. decoration insets evaluation: normal vs fullscreen vs error fallback"
     try std.testing.expect(host.last_error_log_len > 0);
 }
 
+test "19e. aero7 insets follow layout: dwindle border-only, stage/floating Aero" {
+    var host = MockHost{ .active_layout = "dwindle" };
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadFile("examples/aero7.lua");
+
+    var state = decoration_mod.DecorationState{};
+    defer state.deinit(std.testing.allocator, rt.engine, rt.config_gen);
+
+    // Hyprland-style: dwindle keeps only the GLES2 border, no titlebar.
+    const dwindle_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    try std.testing.expectEqual(config_mod.Insets{}, dwindle_insets);
+
+    // Stage Manager and free floating both show the Aero Glass titlebar.
+    host.active_layout = "stage";
+    state.invalidate();
+    const stage_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    try std.testing.expectEqual(
+        config_mod.Insets{ .top = 28, .right = 6, .bottom = 6, .left = 6 },
+        stage_insets,
+    );
+
+    host.active_layout = "floating";
+    state.invalidate();
+    const floating_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    try std.testing.expectEqual(
+        config_mod.Insets{ .top = 28, .right = 6, .bottom = 6, .left = 6 },
+        floating_insets,
+    );
+
+    // The draw callback suppresses the titlebar and caption-button hit regions
+    // in dwindle so the whole client surface stays clickable.
+    host.active_layout = "dwindle";
+    state.invalidate();
+    rt.updateDecorationState(
+        &state,
+        std.testing.allocator,
+        host.win_id,
+        "Terminal",
+        true,
+        false,
+        false,
+        800,
+        600,
+    );
+    try std.testing.expectEqual(@as(usize, 0), state.hits.items.len);
+    for (state.cmds.items) |cmd| switch (cmd) {
+        .text => return error.TestUnexpectedResult,
+        else => {},
+    };
+
+    // ... and restores them for the Aero-framed layouts.
+    host.active_layout = "stage";
+    state.invalidate();
+    rt.updateDecorationState(
+        &state,
+        std.testing.allocator,
+        host.win_id,
+        "Terminal",
+        true,
+        false,
+        false,
+        800,
+        600,
+    );
+    try std.testing.expect(state.hits.items.len >= 4);
+
+    // Fullscreen always disables the frame, regardless of the layout.
+    const fs_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, true, true);
+    try std.testing.expectEqual(config_mod.Insets{}, fs_insets);
+
+    // Mode keybindings: Alt+Shift+S = stage, Alt+Shift+F = floating.
+    const alt_shift: u32 =
+        @as(u32, @intCast(c.WLR_MODIFIER_ALT)) | @as(u32, @intCast(c.WLR_MODIFIER_SHIFT));
+    var found_stage = false;
+    var found_floating = false;
+    for (rt.config.keybinds.items) |kb| {
+        if (kb.mods != alt_shift) continue;
+        if (kb.keysym == @as(c.xkb_keysym_t, @intCast(c.XKB_KEY_s))) found_stage = true;
+        if (kb.keysym == @as(c.xkb_keysym_t, @intCast(c.XKB_KEY_f))) found_floating = true;
+    }
+    try std.testing.expect(found_stage);
+    try std.testing.expect(found_floating);
+
+    // Mouse-follows-focus is a dwindle-only behavior in the Aero theme.
+    try std.testing.expect(rt.shouldFocusFollowMouse("dwindle", 1, .{}));
+    try std.testing.expect(!rt.shouldFocusFollowMouse("stage", 1, .{}));
+    try std.testing.expect(!rt.shouldFocusFollowMouse("floating", 1, .{}));
+}
+
 test "19c. decoration draw() DrawCmd/HitRegion, cache hit, hover diff, on_click, and error safety" {
     var host = MockHost{
         .win_id = 42,
@@ -2528,6 +2875,7 @@ test "19c. decoration draw() DrawCmd/HitRegion, cache hit, hover diff, on_click,
         .win_floating = false,
         .win_fullscreen = false,
         .win_workspace = 2,
+        .active_layout = "stage",
     };
     var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
     defer rt.deinit();

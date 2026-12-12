@@ -6,7 +6,7 @@ be pleasant for daily use: tiling layouts, a Lua configuration language with
 safe hot reload, a custom GLES2 renderer, wlr-layer-shell support for bars and
 launchers, and a small IPC interface for scripting.
 
-Phases 1–7 are implemented:
+Phases 1–8 are implemented:
 
 - **Phase 1** — Nix dev shell, build system, minimal compositor with
   xdg-shell windows, keyboard/pointer input and a wlroots scene graph.
@@ -28,6 +28,10 @@ Phases 1–7 are implemented:
   modal/fixed-size windows, output-covering fullscreen with TOP-layer
   compositing, `sand.setenv` / `sand.spawn_once`, and `sandctl xwayland` /
   `fullscreen`.
+- **Phase 8** — Three switchable dynamic layouts (`dwindle`, Stage
+  Manager-style `stage`, free-floating `floating`), layout-aware decoration
+  insets with instant re-evaluation, and eight-way edge/corner drag resizing
+  with resize cursors.
 
 ## Features
 
@@ -37,8 +41,18 @@ Phases 1–7 are implemented:
 - Tiling layouts:
   - `master` — `master_count` master columns take `master_ratio` of the width,
     remaining windows are stacked vertically on the right.
-  - `dwindle` — recursively halves the remaining area.
+  - `dwindle` — recursively halves the remaining area (Hyprland-style).
+  - `stage` — macOS Stage Manager-style: the focused window sits on a large
+    central stage with the other windows parked in a narrow left strip. Focus
+    changes (click or `focus_next`/`focus_prev`) animate the swap.
+  - `floating` — Windows/KDE-style free placement with a per-workspace cascade;
+    each window keeps its own position/size across layout switches.
   - Lua custom layouts registered with `sand.register_layout`.
+- Per-workspace dynamic layout switching (`set_layout`/`cycle_layout`) with
+  immediate decoration re-evaluation, so a theme can show a titlebar in
+  `stage`/`floating` and a border-only frame in `dwindle`.
+- Eight-way edge/corner drag resizing for floating windows (8 px grab bands,
+  matching resize cursors, 120x80 minimum; caption buttons win over the edge).
 - Nine workspaces, each with its own layout, master ratio/count, tiling order
   and focus-restore state.
 - LuaJIT configuration (`init.lua`) with hot reload:
@@ -245,6 +259,20 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman \
   ./zig-out/bin/sandwm -c examples/init.lua
 ```
 
+To exercise the GLES2 renderer (including the Aero Glass shader) and the
+built-in layout modes without a display:
+
+```sh
+XDG_RUNTIME_DIR=/tmp/sandwm-run WLR_BACKENDS=headless WLR_RENDERER=gles2 \
+  LIBGL_ALWAYS_SOFTWARE=1 ./zig-out/bin/sandwm -c examples/aero7.lua &
+
+export SANDWM_SOCKET=/tmp/sandwm-run/sandwm-wayland-0.sock
+./zig-out/bin/sandctl layout stage
+./zig-out/bin/sandctl layout floating
+./zig-out/bin/sandctl layout dwindle
+./zig-out/bin/sandctl quit
+```
+
 ### Default keybindings (`examples/init.lua`)
 
 | Keys | Action |
@@ -256,15 +284,17 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman \
 | `Alt+1..9` | switch workspace |
 | `Alt+Shift+1..9` | move focused window to workspace |
 | `Alt+Space` | toggle floating |
-| `Alt+Shift+Space` | cycle layout (dwindle → master → custom → dwindle) |
-| `Alt+Shift+D` / `Alt+Shift+M` | set dwindle / master layout |
-| `Alt+Minus` / `Alt+Equal` | adjust master ratio ∓0.05 |
+| `Alt+Shift+Space` | cycle layout (dwindle → stage → floating → custom → dwindle) |
+| `Alt+Shift+D` / `Alt+Shift+S` / `Alt+Shift+F` | set dwindle / stage / floating layout |
+| `Alt+Shift+M` | set the legacy master-stack layout |
+| `Alt+Minus` / `Alt+Equal` | adjust master/stage ratio ∓0.05 |
 | `Alt+Comma` / `Alt+Period` | adjust master count ∓1 |
 | `Alt+Shift+J` / `Alt+Shift+K` | swap with next / previous tiled window |
 | `Alt+Shift+H` | swap focused window with the master slot |
 | `Alt+F` | toggle fullscreen for the focused window |
 | `Alt+Shift+R` | reload configuration |
 | Drag / `xdg_toplevel` move | move a floating window |
+| Border / corner drag | eight-way resize a floating window |
 | `xdg_toplevel` resize | resize a floating window |
 
 On a real VT, use `Ctrl+Alt+F…` to switch back to another VT if needed.
@@ -283,13 +313,54 @@ reloaded automatically when it changes on disk; `SIGUSR1` and
 a syntax error or an invalid value, sandwm logs the error and keeps the
 previous configuration and Lua state.
 
-### `sand.layout`
+### `sand.layout` and layout modes
 
 Selects the initial layout for every workspace:
 
 ```lua
-sand.layout = "dwindle"   -- "dwindle", "master", or a custom registered name
+sand.layout = "dwindle"   -- "dwindle", "stage", "floating", "master", or a custom layout
 ```
+
+Each workspace keeps its own layout. Switch at runtime with
+`sand.set_layout("stage")`, cycle with `sand.cycle_layout()`, or use the IPC
+equivalent (`sandctl layout stage`). The built-in cycle is
+`dwindle` → `stage` → `floating` → registered custom layouts → `dwindle`;
+the legacy `master` layout stays available through `sand.set_layout("master")`
+but is not part of the cycle.
+
+- `dwindle` — Hyprland-style recursive halving. With a theme that returns zero
+  insets for this layout it renders as a plain border.
+- `stage` — macOS Stage Manager-style. The focused window fills the central
+  stage; every other window is parked in a vertical strip on the left. The
+  strip width is `clamp(inner_w * (1 - master_ratio), 180, 360)` (so
+  `adjust_master_ratio` tunes the split). Clicking a strip window — or using
+  `focus_next` / `focus_prev` — immediately re-arranges, animating the newly
+  focused window onto the stage and the old one into the strip.
+- `floating` — Windows/KDE-style free placement. Windows are never tiled: each
+  keeps its own `floating_geo`. A window placed for the first time gets its
+  natural client size (or 65% x 70% of the usable area, clamped to a 120x80
+  minimum) and is cascaded by 32 px, wrapping back to the start when it would
+  leave the usable area. Clicking a window raises it to the front (scene graph
+  and draw order). Switching to `dwindle`/`stage` and back restores the saved
+  position and size exactly.
+- `master` — legacy master/stack (see the feature list above).
+
+Every layout change invalidates the active workspace's decoration caches,
+re-evaluates `sand.decoration.insets`, and re-arranges with animation. Themes
+can therefore show an Aero titlebar in `stage`/`floating` and a border-only
+frame in `dwindle` and have the switch take effect immediately.
+
+#### Edge and corner resizing
+
+Floating windows (either the whole workspace is in the `floating` layout or the
+window was floated with `Alt+Space`) have an 8 px resize band around their
+frame; with a decorated theme the left/right/bottom insets are fully grabbable
+too. Hovering an edge changes the cursor to the matching
+`top_side`/`bottom_side`/`left_side`/`right_side` or
+`top_left_corner`/.../`bottom_right_corner` shape. Dragging with the left
+button resizes smoothly, clamps to a 120x80 minimum, and stores the result in
+`floating_geo`. Decoration caption buttons (close/maximize/minimize) always win
+over the resize edge.
 
 ### `sand.focus_follows_mouse`
 
@@ -309,7 +380,8 @@ end
 
 The `ctx` table passed to the predicate contains:
 
-- `ctx.layout` — active workspace layout name (e.g. `"dwindle"`, `"master"`),
+- `ctx.layout` — active workspace layout name (e.g. `"dwindle"`, `"stage"`,
+  `"floating"`, `"master"` or a custom name),
 - `ctx.workspace` — active workspace number (`1..9`),
 - `ctx.window` — hovered window table `{ app_id, title, floating, fullscreen }`.
 
@@ -408,6 +480,11 @@ Run sandwm with the included Windows 7 Aero Glass theme:
 custom GLSL fragment shader (`aero_glass`), double-bevel glass borders, a
 draggable titlebar with double-click fullscreen toggle, drop-shadowed title
 text, and top-right Windows 7 caption buttons (`—`, `□`, `×`) with hover glows.
+Its `insets` callback is layout-aware: `dwindle` is border-only
+(`{ 0, 0, 0, 0 }`), while `stage` and `floating` show the Aero titlebar
+(`{ top = 28, right = 6, bottom = 6, left = 6 }`). Switch modes with
+`Alt+Shift+D` (dwindle), `Alt+Shift+S` (stage), `Alt+Shift+F` (floating), or
+cycle with `Alt+Shift+Space`; the frame changes immediately.
 
 #### `sand.register_shader(name, glsl_fragment_src)`
 
@@ -615,7 +692,7 @@ Available actions inside `sand`:
 | `sand.cycle_layout()` | cycle layouts |
 | `sand.workspace(n)` | switch to workspace `1..9` |
 | `sand.move_to_workspace(n)` | move the focused window |
-| `sand.adjust_master_ratio(delta)` | change master ratio |
+| `sand.adjust_master_ratio(delta)` | change master/stage ratio |
 | `sand.adjust_master_count(delta)` | change master count |
 | `sand.swap_next()` / `sand.swap_prev()` | reorder tiling sequence |
 | `sand.swap_master()` | move focused window to the master slot |
@@ -721,7 +798,7 @@ Commands:
 | Command | Description |
 |---------|-------------|
 | `reload` | reload `init.lua` with safe rollback |
-| `layout <name\|cycle>` | set the active workspace layout, or cycle it |
+| `layout <name\|cycle>` | set the active workspace layout (`dwindle`, `stage`, `floating`, `master`, custom) or cycle it |
 | `workspace <1-9>` | switch the active workspace |
 | `workspaces` | JSON state of all nine workspaces |
 | `windows` | JSON list of managed windows |
@@ -863,7 +940,7 @@ src/workspace.zig      nine workspaces: layout state, tiling order, focus restor
 src/xwayland.zig       xwayland-satellite lifecycle, display selection, DISPLAY export
 src/ipc.zig            Unix socket server, command parsing, JSON dispatch
 src/sandctl.zig        sandctl CLI
-src/layout/            Rect/WindowInfo types, master/dwindle, Lua layout dispatch
+src/layout/            Rect/WindowInfo types, master/dwindle/stage/floating, Lua dispatch
 src/config.zig         config model, style/color parsers, layout & shader registry
 src/decoration.zig     programmable decoration model, draw commands, hit regions, cache
 src/script/            ScriptEngine abstraction, LuaJIT backend, hot-reload runtime

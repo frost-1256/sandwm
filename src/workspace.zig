@@ -24,6 +24,9 @@ pub const Workspace = struct {
     focus_id: ?u64 = null,
     /// Tiling order (toplevel ids) for this workspace.
     order: std.ArrayListUnmanaged(u64) = .{},
+    /// Next cascade slot used by the `floating` layout when a window is first
+    /// placed. Persists per workspace so new windows continue the cascade.
+    cascade_index: u32 = 0,
 
     pub fn deinit(self: *Workspace, gpa: std.mem.Allocator) void {
         gpa.free(self.layout_name);

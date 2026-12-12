@@ -15,6 +15,7 @@ const gles2_mod = @import("render/gles2.zig");
 const ipc_mod = @import("ipc.zig");
 const layer_mod = @import("layer.zig");
 const layout_mod = @import("layout/engine.zig");
+const floating_layout = @import("layout/floating.zig");
 const layout_types = @import("layout/types.zig");
 const luajit_mod = @import("script/luajit.zig");
 const protocols_mod = @import("protocols.zig");
@@ -123,6 +124,11 @@ pub const Server = struct {
     resize_edges: u32 = 0,
     dec_press: ?DecPressState = null,
     dec_last_click: ?DecClickRecord = null,
+    /// True while an edge/corner drag started by a decoration press is active;
+    /// the matching button release must not be forwarded to the client.
+    dec_resize: bool = false,
+    /// True while the pointer currently shows a resize-edge cursor.
+    edge_cursor_active: bool = false,
 
     startup_cmd: ?[]const u8 = null,
     startup_child: ?std.process.Child = null,
@@ -550,6 +556,37 @@ pub const Server = struct {
         return self.protocols.isLocked();
     }
 
+    /// True when the active workspace uses the free-floating layout.
+    pub fn isFreeFloatingLayout(self: *const Server) bool {
+        return std.mem.eql(
+            u8,
+            self.workspaces.activeWorkspaceConst().layout_name,
+            layout_mod.LAYOUT_FLOATING,
+        );
+    }
+
+    /// True when `t` should keep free geometry: either the whole workspace is
+    /// in the `floating` layout or the window was individually floated.
+    pub fn windowKeepsFreeGeometry(self: *const Server, t: *const toplevel.Toplevel) bool {
+        return t.floating or self.isFreeFloatingLayout();
+    }
+
+    /// Raise `t` to the top of the scene graph (GLES2 draw order) and move it
+    /// to the end of `mapped` (topmost-last hit-test/decor order).
+    pub fn raiseToplevel(self: *Server, t: *toplevel.Toplevel) void {
+        c.wlr_scene_node_raise_to_top(&t.scene_tree.node);
+
+        const len = self.mapped.items.len;
+        if (len < 2) return;
+        for (self.mapped.items, 0..) |item, i| {
+            if (item != t) continue;
+            if (i + 1 == len) return;
+            const moved = self.mapped.orderedRemove(i);
+            self.mapped.appendAssumeCapacity(moved);
+            return;
+        }
+    }
+
     /// Give keyboard focus to `toplevel`, raise it in the scene graph and
     /// remember it for workspace focus restoration.
     pub fn focusToplevel(self: *Server, maybe_toplevel: ?*toplevel.Toplevel) void {
@@ -557,6 +594,11 @@ pub const Server = struct {
         const t = maybe_toplevel orelse return;
         if (!t.mapped) return;
         if (t.workspace != self.workspaces.active) return;
+
+        // In the floating layout (and for individually floating windows) every
+        // click must bring the window to the front, even when it already owns
+        // keyboard focus.
+        if (self.windowKeepsFreeGeometry(t)) self.raiseToplevel(t);
 
         // A launcher/bar may currently own keyboard focus. Re-enter the
         // toplevel even when it is already the logical focus.
@@ -593,6 +635,17 @@ pub const Server = struct {
         if (t.anim.animateOpacity(t.desiredOpacity(), anim_cfg, now_ns)) {
             self.animator.markActive();
         }
+
+        // Stage Manager: the focused window slides onto the central stage and
+        // the previously focused one shrinks into the left strip immediately.
+        if (std.mem.eql(
+            u8,
+            self.workspaces.activeWorkspaceConst().layout_name,
+            layout_mod.LAYOUT_STAGE,
+        )) {
+            self.arrange();
+        }
+
         self.scheduleAllOutputFrames();
     }
 
@@ -903,6 +956,11 @@ pub const Server = struct {
             break :blk layout_name_heap.?;
         };
 
+        // In the free-floating layout every window participates (even windows
+        // toggled individually floating); otherwise explicit floating windows
+        // stay out of the tiling set and keep their own geometry.
+        const is_free_layout = std.mem.eql(u8, layout_name, layout_mod.LAYOUT_FLOATING);
+
         // Gather tiled windows without heap allocation in the common case.
         var order_stack: [arrange_stack_windows]*toplevel.Toplevel = undefined;
         var order_overflow: std.ArrayListUnmanaged(*toplevel.Toplevel) = .{};
@@ -912,7 +970,8 @@ pub const Server = struct {
 
         for (ws.order.items) |window_id| {
             const t = self.findToplevelById(window_id) orelse continue;
-            if (!t.mapped or t.floating or t.fullscreen) continue;
+            if (!t.mapped or t.fullscreen) continue;
+            if (!is_free_layout and t.floating) continue;
 
             if (!overflowed and order_len < order_stack.len) {
                 order_stack[order_len] = t;
@@ -943,7 +1002,8 @@ pub const Server = struct {
                 infos[i] = .{
                     .app_id = toplevelAppId(t),
                     .title = toplevelTitle(t),
-                    .floating = false,
+                    .floating = t.floating,
+                    .focused = self.focused == t,
                 };
             }
 
@@ -961,7 +1021,62 @@ pub const Server = struct {
                 .master_ratio = ws.master_ratio,
                 .master_count = ws.master_count,
             };
+
+            var floating_inputs_stack: [arrange_stack_windows]floating_layout.Input = undefined;
+            var floating_inputs_heap: ?[]floating_layout.Input = null;
+            defer if (floating_inputs_heap) |buf| self.gpa.free(buf);
+            const floating_inputs: []floating_layout.Input = if (is_free_layout) blk: {
+                if (order.len <= floating_inputs_stack.len) {
+                    break :blk floating_inputs_stack[0..order.len];
+                }
+                floating_inputs_heap = self.gpa.alloc(floating_layout.Input, order.len) catch return;
+                break :blk floating_inputs_heap.?;
+            } else &.{};
+
+            // Natural outer size for first-time floating windows: the client's
+            // current geometry plus decoration insets, or the layout default.
+            if (is_free_layout) {
+                for (order, 0..) |t, i| {
+                    const insets = self.effectiveDecorationInsets(t);
+                    const geo = t.xdg_surface.geometry;
+                    const wanted = t.xdg_toplevel.current;
+                    const client_w = if (geo.width > 0)
+                        geo.width
+                    else if (wanted.min_width > 0)
+                        wanted.min_width
+                    else
+                        0;
+                    const client_h = if (geo.height > 0)
+                        geo.height
+                    else if (wanted.min_height > 0)
+                        wanted.min_height
+                    else
+                        0;
+                    floating_inputs[i] = .{
+                        .geo = t.floating_geo,
+                        .natural_width = if (client_w > 0) client_w + insets.left + insets.right else 0,
+                        .natural_height = if (client_h > 0) client_h + insets.top + insets.bottom else 0,
+                    };
+                }
+            }
+
             const written = blk: {
+                if (is_free_layout) {
+                    const result = floating_layout.compute(
+                        area,
+                        opts,
+                        floating_inputs,
+                        ws.cascade_index,
+                        rects,
+                    );
+                    ws.cascade_index = result.next_cascade;
+                    for (order, 0..) |t, i| {
+                        if (i >= result.written) break;
+                        t.floating_geo = rects[i];
+                    }
+                    break :blk result.written;
+                }
+
                 // Custom layouts execute arbitrary Lua. Defer reloads requested
                 // from inside them until the layout call has returned, so the
                 // active Lua state/config cannot be freed underneath us.
@@ -995,6 +1110,7 @@ pub const Server = struct {
                 const client_w = @max(1, rect.width - insets.left - insets.right);
                 const client_h = @max(1, rect.height - insets.top - insets.bottom);
                 t.target_geo = rect;
+                if (is_free_layout) t.floating_geo = rect;
                 if (t.anim.animateTo(
                     animation.RectF.fromRect(rect),
                     t.desiredOpacity(),
@@ -1052,6 +1168,7 @@ pub const Server = struct {
 
         t.floating = true;
         const rect = self.floatingPlacement(t);
+        t.floating_geo = rect;
         self.applyWindowRect(t, rect, true);
     }
 
@@ -1060,10 +1177,16 @@ pub const Server = struct {
         if (t.floating == floating) return;
         t.floating = floating;
         if (floating) {
-            const rect = if (t.target_geo.width > 0 and t.target_geo.height > 0)
+            // Prefer the geometry the window had in the `floating` layout so
+            // toggling floating on and off feels stable; otherwise keep the
+            // current tiled rectangle.
+            const rect = if (t.floating_geo) |geo|
+                if (geo.width > 0 and geo.height > 0) geo else self.floatingPlacement(t)
+            else if (t.target_geo.width > 0 and t.target_geo.height > 0)
                 t.target_geo
             else
                 self.floatingPlacement(t);
+            t.floating_geo = rect;
             self.applyWindowRect(t, rect, true);
         }
         self.arrange();
@@ -1304,7 +1427,13 @@ pub const Server = struct {
                 active_count += 1;
             }
             const cur = t.anim.current_geo.toRect();
-            const insets = self.effectiveDecorationInsets(t);
+            // Hidden workspaces must not evaluate layout-dependent insets with
+            // the active workspace's layout; their caches are refreshed when
+            // the workspace becomes active again.
+            const insets = if (t.workspace == self.workspaces.active)
+                self.effectiveDecorationInsets(t)
+            else
+                t.decoration.insets;
             c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x + insets.left, cur.y + insets.top);
         }
         self.animator.any_active = still_active;
@@ -1321,6 +1450,14 @@ pub const Server = struct {
         for (self.toplevels.items) |t| {
             const visible = t.mapped and t.workspace == target;
             c.wlr_scene_node_set_enabled(&t.scene_tree.node, visible);
+        }
+
+        // Decoration insets may depend on the workspace layout (Aero titlebar
+        // in stage/floating, border-only in dwindle). Drop caches for the
+        // windows that are about to become visible so `insets` is re-evaluated
+        // in the context of this workspace.
+        for (self.mapped.items) |t| {
+            if (t.workspace == target) t.decoration.invalidate();
         }
 
         self.clearFocus();
@@ -1360,48 +1497,56 @@ pub const Server = struct {
         self.scheduleAllOutputFrames();
     }
 
+    /// Drops the decoration caches of the active workspace and immediately
+    /// re-evaluates `insets` (which may depend on the layout name, e.g. the
+    /// Aero theme showing a titlebar only outside `dwindle`). The next draw
+    /// pass regenerates the cached draw commands and hit regions.
+    fn refreshActiveWorkspaceDecorations(self: *Server) void {
+        const active = self.workspaces.active;
+        for (self.mapped.items) |t| {
+            if (t.workspace != active) continue;
+            t.decoration.invalidate();
+            _ = self.effectiveDecorationInsets(t);
+        }
+        self.prepareVisibleDecorations();
+    }
+
     pub fn setActiveLayout(self: *Server, name: []const u8) void {
+        if (!self.workspaces_initialized) {
+            log(c.WLR_ERROR, "sandwm: set_layout('{s}') ignored before workspaces exist; use sand.layout in the configuration", .{name});
+            return;
+        }
         const workspace = self.workspaces.activeWorkspace();
-        self.workspaces.setLayout(workspace.id, name) catch |err| {
+        const workspace_id = workspace.id;
+        self.workspaces.setLayout(workspace_id, name) catch |err| {
             log(c.WLR_ERROR, "sandwm: cannot set layout '{s}': {s}", .{ name, @errorName(err) });
             return;
         };
-        log(c.WLR_INFO, "sandwm: workspace {d} layout={s}", .{ workspace.id, name });
+        log(c.WLR_INFO, "sandwm: workspace {d} layout={s}", .{ workspace_id, name });
         self.last_hover_toplevel_id = null;
-        self.arrange();
-    }
 
-    /// Cycle dwindle -> master -> registered custom layouts -> dwindle.
-    pub fn cycleLayout(self: *Server) void {
-        const layout_config = &self.runtime.config.layout;
-        const current = self.workspaces.activeWorkspaceConst().layout_name;
+        // Layout changes alter decoration insets (titlebar vs. border-only),
+        // so cached insets/draw commands must be dropped before retiling.
+        self.refreshActiveWorkspaceDecorations();
 
-        var next: []const u8 = layout_mod.LAYOUT_DWINDLE;
-        if (std.mem.eql(u8, current, layout_mod.LAYOUT_DWINDLE)) {
-            next = layout_mod.LAYOUT_MASTER;
-        } else if (std.mem.eql(u8, current, layout_mod.LAYOUT_MASTER)) {
-            next = if (layout_config.custom_layouts.items.len > 0)
-                layout_config.custom_layouts.items[0].name
-            else
-                layout_mod.LAYOUT_DWINDLE;
-        } else {
-            var custom_index: ?usize = null;
-            for (layout_config.custom_layouts.items, 0..) |custom, i| {
-                if (std.mem.eql(u8, custom.name, current)) {
-                    custom_index = i;
-                    break;
-                }
-            }
-            if (custom_index) |index| {
-                next = if (index + 1 < layout_config.custom_layouts.items.len)
-                    layout_config.custom_layouts.items[index + 1].name
-                else
-                    layout_mod.LAYOUT_DWINDLE;
-            } else {
-                // Unknown/stale layout name: jump back to a built-in.
-                next = layout_mod.LAYOUT_MASTER;
+        if (std.mem.eql(u8, name, layout_mod.LAYOUT_FLOATING)) {
+            if (self.focused) |focused| {
+                if (focused.workspace == workspace_id) self.raiseToplevel(focused);
             }
         }
+
+        self.arrange();
+        self.scheduleAllOutputFrames();
+    }
+
+    /// Cycle dwindle -> stage -> floating -> registered custom layouts -> dwindle.
+    pub fn cycleLayout(self: *Server) void {
+        if (!self.workspaces_initialized) return;
+        const current = self.workspaces.activeWorkspaceConst().layout_name;
+        const next = layout_mod.nextLayout(
+            current,
+            self.runtime.config.layout.custom_layouts.items,
+        );
         self.setActiveLayout(next);
     }
 
@@ -1638,6 +1783,7 @@ pub const Server = struct {
     pub fn resetCursorMode(self: *Server) void {
         self.cursor_mode = .passthrough;
         self.grabbed = null;
+        self.dec_resize = false;
     }
 };
 
@@ -1934,8 +2080,7 @@ fn ipcReload(ctx: *anyopaque) void {
 
 fn ipcHasLayout(ctx: *anyopaque, name: []const u8) bool {
     const self: *Server = @ptrCast(@alignCast(ctx));
-    if (std.mem.eql(u8, name, layout_mod.LAYOUT_DWINDLE)) return true;
-    if (std.mem.eql(u8, name, layout_mod.LAYOUT_MASTER)) return true;
+    if (layout_mod.isBuiltin(name)) return true;
     return self.runtime.config.layout.findCustom(name) != null;
 }
 

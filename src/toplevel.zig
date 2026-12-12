@@ -25,6 +25,10 @@ pub const Toplevel = struct {
     workspace: u32 = 1,
     /// Floating windows are excluded from tiling.
     floating: bool = false,
+    /// Free geometry used by the `floating` layout and individually floated
+    /// windows. Preserved across layout switches so the position/size can be
+    /// restored when the workspace returns to `floating`.
+    floating_geo: ?layout_types.Rect = null,
     /// Fullscreen windows cover the whole output and draw above TOP layers.
     fullscreen: bool = false,
     /// State captured when entering fullscreen, restored when leaving it.

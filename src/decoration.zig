@@ -139,6 +139,113 @@ pub fn hashTitle(title: []const u8) u64 {
     return std.hash.Wyhash.hash(0, title);
 }
 
+/// Grabbable border thickness for edge/corner resize, in output pixels.
+pub const RESIZE_BORDER_PX: i32 = 8;
+/// Minimum outer size enforced while dragging a resize edge.
+pub const min_resize_width: i32 = 120;
+pub const min_resize_height: i32 = 80;
+
+/// Eight-way resize edge under the pointer.
+pub const ResizeEdge = enum {
+    none,
+    top,
+    bottom,
+    left,
+    right,
+    top_left,
+    top_right,
+    bottom_left,
+    bottom_right,
+
+    pub fn isActive(self: ResizeEdge) bool {
+        return self != .none;
+    }
+};
+
+/// wlroots `WLR_EDGE_*` bits (see wlr/types/wlr_pointer.h).
+pub const wlr_edge_top: u32 = 1;
+pub const wlr_edge_bottom: u32 = 2;
+pub const wlr_edge_left: u32 = 4;
+pub const wlr_edge_right: u32 = 8;
+
+pub fn toWlrEdges(edge: ResizeEdge) u32 {
+    return switch (edge) {
+        .none => 0,
+        .top => wlr_edge_top,
+        .bottom => wlr_edge_bottom,
+        .left => wlr_edge_left,
+        .right => wlr_edge_right,
+        .top_left => wlr_edge_top | wlr_edge_left,
+        .top_right => wlr_edge_top | wlr_edge_right,
+        .bottom_left => wlr_edge_bottom | wlr_edge_left,
+        .bottom_right => wlr_edge_bottom | wlr_edge_right,
+    };
+}
+
+/// xcursor name used while hovering/grabbing a resize edge.
+pub fn cursorNameForEdge(edge: ResizeEdge) [:0]const u8 {
+    return switch (edge) {
+        .none => "default",
+        .top => "top_side",
+        .bottom => "bottom_side",
+        .left => "left_side",
+        .right => "right_side",
+        .top_left => "top_left_corner",
+        .top_right => "top_right_corner",
+        .bottom_left => "bottom_left_corner",
+        .bottom_right => "bottom_right_corner",
+    };
+}
+
+/// Interactive decoration regions (caption buttons with click handlers) take
+/// precedence over edge resizing. Drag-only titlebars do not.
+pub fn regionBlocksResize(hit: HitRegion) bool {
+    return hit.on_click != null;
+}
+
+/// Classifies a point in outer-window-local coordinates as one of the eight
+/// resize edges. The top band is always `border` thick (so the titlebar below it
+/// stays draggable); left/right/bottom bands use `max(inset, border)` so a thick
+/// Aero frame is fully grabbable.
+pub fn hitTestResizeEdge(
+    lx: f64,
+    ly: f64,
+    width: i32,
+    height: i32,
+    insets: Insets,
+    border: i32,
+) ResizeEdge {
+    if (width <= 0 or height <= 0) return .none;
+    const w: f64 = @floatFromInt(width);
+    const h: f64 = @floatFromInt(height);
+    if (lx < 0.0 or ly < 0.0 or lx >= w or ly >= h) return .none;
+
+    const fallback: i32 = @max(border, 1);
+    const top_b: f64 = @floatFromInt(fallback);
+    const bottom_b: f64 = @floatFromInt(@max(@max(insets.bottom, 0), fallback));
+    const left_b: f64 = @floatFromInt(@max(@max(insets.left, 0), fallback));
+    const right_b: f64 = @floatFromInt(@max(@max(insets.right, 0), fallback));
+
+    const on_top = ly < top_b;
+    const on_bottom = ly >= h - bottom_b;
+    const on_left = lx < left_b;
+    const on_right = lx >= w - right_b;
+
+    if (on_top) {
+        if (on_left) return .top_left;
+        if (on_right) return .top_right;
+        return .top;
+    }
+    if (on_bottom) {
+        if (on_left) return .bottom_left;
+        if (on_right) return .bottom_right;
+        return .bottom;
+    }
+    if (on_left) return .left;
+    if (on_right) return .right;
+    return .none;
+}
+
 pub const DecorationState = struct {
     insets: Insets = .{},
     insets_key: InsetsCacheKey = .{},

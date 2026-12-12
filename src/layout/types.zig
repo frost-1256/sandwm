@@ -19,6 +19,9 @@ pub const WindowInfo = struct {
     app_id: []const u8 = "",
     title: []const u8 = "",
     floating: bool = false,
+    /// True for the active workspace's keyboard-focused window. Used by the
+    /// `stage` layout to pick the window shown on the central stage.
+    focused: bool = false,
 };
 
 /// Layout tuning knobs, taken from the active workspace and style config.
@@ -31,6 +34,8 @@ pub const Options = struct {
 
 pub const layout_dwindle = "dwindle";
 pub const layout_master = "master";
+pub const layout_stage = "stage";
+pub const layout_floating = "floating";
 
 pub const min_master_ratio: f32 = 0.15;
 pub const max_master_ratio: f32 = 0.85;

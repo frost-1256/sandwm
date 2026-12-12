@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("c.zig").c;
 const config_mod = @import("config.zig");
+const decoration_mod = @import("decoration.zig");
 const layer_mod = @import("layer.zig");
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
@@ -317,6 +318,8 @@ const DecorationHit = struct {
     toplevel: *toplevel.Toplevel,
     local_x: f32,
     local_y: f32,
+    /// Resize edge under the pointer when the window keeps free geometry.
+    edge: decoration_mod.ResizeEdge = .none,
 };
 
 fn classifyPointerTarget(
@@ -365,7 +368,8 @@ fn classifyPointerTarget(
             }
         }
 
-        if (deco_enabled and !t.fullscreen) {
+        const free_geometry = server.windowKeepsFreeGeometry(t);
+        if (!t.fullscreen and (deco_enabled or free_geometry)) {
             const outer = toplevelOuterRect(t);
             if (outer.w > 0.0 and outer.h > 0.0 and
                 lx >= outer.x and lx < outer.x + outer.w and
@@ -381,11 +385,41 @@ fn classifyPointerTarget(
                 const cx1 = outer.x + outer.w - right;
                 const cy1 = outer.y + outer.h - bottom;
                 const in_client = lx >= cx0 and lx < cx1 and ly >= cy0 and ly < cy1;
-                if (!in_client) {
+
+                const local_x = lx - outer.x;
+                const local_y = ly - outer.y;
+                var edge: decoration_mod.ResizeEdge = .none;
+                var blocked = false;
+                if (deco_enabled) {
+                    const local_hit = t.decoration.hitTest(
+                        @floatCast(local_x),
+                        @floatCast(local_y),
+                    );
+                    // Caption buttons win over edge resizing; drag-only
+                    // titlebars do not (the top band stays a resize edge).
+                    blocked = if (local_hit) |h| decoration_mod.regionBlocksResize(h) else false;
+                }
+                if (free_geometry and !blocked) {
+                    const outer_w: i32 = @intFromFloat(@round(outer.w));
+                    const outer_h: i32 = @intFromFloat(@round(outer.h));
+                    edge = decoration_mod.hitTestResizeEdge(
+                        local_x,
+                        local_y,
+                        outer_w,
+                        outer_h,
+                        ins,
+                        decoration_mod.RESIZE_BORDER_PX,
+                    );
+                }
+                // Decoration frames (titlebar, borders) and floating resize
+                // bands are compositor-owned areas; everything else belongs to
+                // the client surface.
+                if (!in_client or edge != .none) {
                     return .{ .decoration = .{
                         .toplevel = t,
-                        .local_x = @floatCast(lx - outer.x),
-                        .local_y = @floatCast(ly - outer.y),
+                        .local_x = @floatCast(local_x),
+                        .local_y = @floatCast(local_y),
+                        .edge = edge,
                     } };
                 }
             }
@@ -449,6 +483,14 @@ pub fn handleCursorButton(listener: ?*c.wl_listener, data: ?*anyopaque) callconv
             .decoration => |dh| {
                 const t = dh.toplevel;
                 server.focusToplevel(t);
+                if (event.button == BTN_LEFT and dh.edge != .none) {
+                    // Edge/corner drag resize takes precedence over decoration
+                    // drag regions (caption buttons were already excluded).
+                    server.clearDecPress();
+                    server.dec_resize = true;
+                    server.beginInteractive(t, .resize, decoration_mod.toWlrEdges(dh.edge));
+                    return;
+                }
                 const hit_opt = t.decoration.hitTest(dh.local_x, dh.local_y);
                 if (event.button == BTN_LEFT) {
                     server.clearDecPress();
@@ -509,6 +551,14 @@ pub fn handleCursorButton(listener: ?*c.wl_listener, data: ?*anyopaque) callconv
             },
         }
     } else {
+        if (server.dec_resize) {
+            // The press was consumed by an edge/corner resize grab, so the
+            // release must not be forwarded to the client.
+            server.dec_resize = false;
+            if (server.cursor_mode != .passthrough) server.resetCursorMode();
+            server.scheduleAllOutputFrames();
+            return;
+        }
         if (server.dec_press) |press| {
             server.dec_press = null;
             defer server.gpa.free(press.hit_id);
@@ -665,6 +715,7 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
                 else
                     480.0;
                 t.target_geo = .{ .x = x, .y = y, .width = @intFromFloat(@round(w)), .height = @intFromFloat(@round(h)) };
+                if (server.windowKeepsFreeGeometry(t)) t.floating_geo = t.target_geo;
                 t.anim.snap(.{ .x = @floatFromInt(x), .y = @floatFromInt(y), .width = w, .height = h }, t.desiredOpacity());
                 server.scheduleAllOutputFrames();
             }
@@ -710,6 +761,10 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
     switch (classifyPointerTarget(server, server.cursor.x, server.cursor.y, hit_node, hit_sx, hit_sy)) {
         .layer => |hit| {
             updateDecorationHover(server, null, null);
+            if (server.edge_cursor_active) {
+                c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
+                server.edge_cursor_active = false;
+            }
             c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
             c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
             server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
@@ -719,7 +774,12 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
         .decoration => |dh| {
             const hit_opt = dh.toplevel.decoration.hitTest(dh.local_x, dh.local_y);
             updateDecorationHover(server, dh.toplevel, if (hit_opt) |h| h.id else null);
-            c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
+            c.wlr_cursor_set_xcursor(
+                server.cursor,
+                server.cursor_manager,
+                decoration_mod.cursorNameForEdge(dh.edge).ptr,
+            );
+            server.edge_cursor_active = dh.edge != .none;
             c.wlr_seat_pointer_clear_focus(server.seat);
             server.protocols.onPointerFocusChanged(null, 0, 0);
 
@@ -731,6 +791,12 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
         },
         .client => |hit| {
             updateDecorationHover(server, null, null);
+            // Leaving a resize edge: hand the cursor back to the client (which
+            // may immediately replace it with a text/resize cursor of its own).
+            if (server.edge_cursor_active) {
+                c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
+                server.edge_cursor_active = false;
+            }
             c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
             c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
             server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
@@ -747,6 +813,7 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
     updateDecorationHover(server, null, null);
     server.last_hover_toplevel_id = null;
     c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
+    server.edge_cursor_active = false;
     c.wlr_seat_pointer_clear_focus(server.seat);
     server.protocols.onPointerFocusChanged(null, 0, 0);
 }
@@ -760,8 +827,8 @@ fn hasMappedLayerSurface(server: *const Server) bool {
 
 fn resizeToplevel(server: *Server, t: *toplevel.Toplevel) void {
     const insets = server.effectiveDecorationInsets(t);
-    const min_w = insets.left + insets.right + 1;
-    const min_h = insets.top + insets.bottom + 1;
+    const min_w = @max(insets.left + insets.right + 1, decoration_mod.min_resize_width);
+    const min_h = @max(insets.top + insets.bottom + 1, decoration_mod.min_resize_height);
     const border_x = server.cursor.x - server.grab_x;
     const border_y = server.cursor.y - server.grab_y;
 
@@ -803,6 +870,7 @@ fn resizeToplevel(server: *Server, t: *toplevel.Toplevel) void {
         client_h,
     );
     t.target_geo = .{ .x = rx, .y = ry, .width = rw, .height = rh };
+    if (server.windowKeepsFreeGeometry(t)) t.floating_geo = t.target_geo;
     t.anim.snap(.{
         .x = @floatFromInt(rx),
         .y = @floatFromInt(ry),

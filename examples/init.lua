@@ -1,7 +1,9 @@
 -- sandwm example configuration
 -- Copy to $XDG_CONFIG_HOME/sandwm/init.lua or ~/.config/sandwm/init.lua
 
--- Default tiling layout ("dwindle", "master", or a custom registered name)
+-- Default tiling layout ("dwindle", "stage", "floating", "master", or a
+-- custom registered name). Switch with Alt+Shift+D/S/F or cycle with
+-- Alt+Shift+Space.
 sand.layout = "dwindle"
 
 -- Focus follows mouse: boolean or function(ctx)
@@ -113,9 +115,19 @@ sand.bind("alt", "Escape", function()
     sand.quit()
 end)
 
--- Layout selection and cycling
+-- Layout selection and cycling.
+-- `dwindle` (Hyprland-style recursive halves), `stage` (macOS Stage Manager),
+-- `floating` (Windows/KDE-style free placement), plus Lua custom layouts.
 sand.bind("alt+shift", "d", function()
     sand.set_layout("dwindle")
+end)
+
+sand.bind("alt+shift", "s", function()
+    sand.set_layout("stage")
+end)
+
+sand.bind("alt+shift", "f", function()
+    sand.set_layout("floating")
 end)
 
 sand.bind("alt+shift", "m", function()

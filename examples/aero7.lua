@@ -147,10 +147,13 @@ end
 sand.decoration = {
     enabled = true,
     insets = function(win)
-        if win.fullscreen then
+        -- Mode-aware frame: dwindle is Hyprland-style border-only, while the
+        -- stage/floating layouts get the full Windows 7 Aero Glass titlebar
+        -- and caption buttons. Switching layouts re-evaluates this immediately.
+        if win.fullscreen or sand.get_layout() == "dwindle" then
             return { top = 0, right = 0, bottom = 0, left = 0 }
         end
-        return { top = 30, right = 6, bottom = 6, left = 6 }
+        return { top = 28, right = 6, bottom = 6, left = 6 }
     end,
     draw = function(win, ui)
         local ins = ui.insets
@@ -187,80 +190,85 @@ sand.decoration = {
             })
         end
 
-        -- 3. Titlebar hit region (registered before buttons so buttons take priority)
-        ui:hit("titlebar", 0, 0, ui.w, top_h, {
-            drag = true,
-            on_double_click = function()
-                win:toggle_fullscreen()
-            end,
-        })
-
-        -- 4. Title text with drop shadow
-        local title = (win.title ~= "" and win.title) or (win.app_id ~= "" and win.app_id) or "sandwm"
-        local buttons_total_w = 114
-        local text_max_w = math.max(0, ui.w - buttons_total_w - 20)
-        if text_max_w >= 8 then
-            ui:text(title, 12, 7, {
-                max_w = text_max_w,
-                color = focused and "#ffffffff" or "#e2e8f0cc",
-                shadow = true,
-                shadow_color = "#000000aa",
-                scale = 1.0,
-            })
-        end
-
-        -- 5. Windows 7 top-right 3 caption buttons: [—] [□] [×]
-        local btn_y = 4
-        local btn_h = 20
-        local gap = 2
-        local close_w = 42
-        local norm_w = 28
-        local right_pad = 8
-
-        local close_x = ui.w - right_pad - close_w
-        local max_x = close_x - gap - norm_w
-        local min_x = max_x - gap - norm_w
-
-        if min_x > 8 then
-            -- Floating toggle button (—)
-            draw_glass_button(ui, "btn_float", min_x, btn_y, norm_w, btn_h, focused, false)
-            local my = btn_y + 13
-            ui:line(min_x + 9, my + 1, min_x + norm_w - 9, my + 1, { thickness = 1.6, color = "#00000066" })
-            ui:line(min_x + 9, my, min_x + norm_w - 9, my, { thickness = 1.6, color = "#ffffffff" })
-            ui:hit("btn_float", min_x, btn_y, norm_w, btn_h, {
-                on_click = function()
-                    win:toggle_floating()
-                end,
-            })
-
-            -- Fullscreen toggle button (□)
-            draw_glass_button(ui, "btn_max", max_x, btn_y, norm_w, btn_h, focused, false)
-            local sx = max_x + 9
-            local sy = btn_y + 5
-            ui:border(sx + 1, sy + 1, 10, 10, { width = 1.4, radius = 0, color = "#00000066" })
-            ui:border(sx, sy, 10, 10, { width = 1.4, radius = 0, color = "#ffffffff" })
-            ui:hit("btn_max", max_x, btn_y, norm_w, btn_h, {
-                on_click = function()
+        -- Titlebar and caption buttons exist only for Aero-framed layouts
+        -- (stage/floating). dwindle is deliberately border-only: no
+        -- titlebar hits, so clicks reach the client surface everywhere.
+        if top_h > 0 then
+            -- 3. Titlebar hit region (registered before buttons so buttons take priority)
+            ui:hit("titlebar", 0, 0, ui.w, top_h, {
+                drag = true,
+                on_double_click = function()
                     win:toggle_fullscreen()
                 end,
             })
-        end
 
-        if close_x > 8 then
-            -- Close button (×)
-            draw_glass_button(ui, "btn_close", close_x, btn_y, close_w, btn_h, focused, true)
-            local cx = close_x + close_w * 0.5
-            local cy = btn_y + btn_h * 0.5
-            local r = 4.0
-            ui:line(cx - r + 0.8, cy - r + 0.8, cx + r + 0.8, cy + r + 0.8, { thickness = 1.7, color = "#00000066" })
-            ui:line(cx + r + 0.8, cy - r + 0.8, cx - r + 0.8, cy + r + 0.8, { thickness = 1.7, color = "#00000066" })
-            ui:line(cx - r, cy - r, cx + r, cy + r, { thickness = 1.7, color = "#ffffffff" })
-            ui:line(cx + r, cy - r, cx - r, cy + r, { thickness = 1.7, color = "#ffffffff" })
-            ui:hit("btn_close", close_x, btn_y, close_w, btn_h, {
-                on_click = function()
-                    win:close()
-                end,
-            })
+            -- 4. Title text with drop shadow
+            local title = (win.title ~= "" and win.title) or (win.app_id ~= "" and win.app_id) or "sandwm"
+            local buttons_total_w = 114
+            local text_max_w = math.max(0, ui.w - buttons_total_w - 20)
+            if text_max_w >= 8 then
+                ui:text(title, 12, 7, {
+                    max_w = text_max_w,
+                    color = focused and "#ffffffff" or "#e2e8f0cc",
+                    shadow = true,
+                    shadow_color = "#000000aa",
+                    scale = 1.0,
+                })
+            end
+
+            -- 5. Windows 7 top-right 3 caption buttons: [—] [□] [×]
+            local btn_y = 4
+            local btn_h = 20
+            local gap = 2
+            local close_w = 42
+            local norm_w = 28
+            local right_pad = 8
+
+            local close_x = ui.w - right_pad - close_w
+            local max_x = close_x - gap - norm_w
+            local min_x = max_x - gap - norm_w
+
+            if min_x > 8 then
+                -- Floating toggle button (—)
+                draw_glass_button(ui, "btn_float", min_x, btn_y, norm_w, btn_h, focused, false)
+                local my = btn_y + 13
+                ui:line(min_x + 9, my + 1, min_x + norm_w - 9, my + 1, { thickness = 1.6, color = "#00000066" })
+                ui:line(min_x + 9, my, min_x + norm_w - 9, my, { thickness = 1.6, color = "#ffffffff" })
+                ui:hit("btn_float", min_x, btn_y, norm_w, btn_h, {
+                    on_click = function()
+                        win:toggle_floating()
+                    end,
+                })
+
+                -- Fullscreen toggle button (□)
+                draw_glass_button(ui, "btn_max", max_x, btn_y, norm_w, btn_h, focused, false)
+                local sx = max_x + 9
+                local sy = btn_y + 5
+                ui:border(sx + 1, sy + 1, 10, 10, { width = 1.4, radius = 0, color = "#00000066" })
+                ui:border(sx, sy, 10, 10, { width = 1.4, radius = 0, color = "#ffffffff" })
+                ui:hit("btn_max", max_x, btn_y, norm_w, btn_h, {
+                    on_click = function()
+                        win:toggle_fullscreen()
+                    end,
+                })
+            end
+
+            if close_x > 8 then
+                -- Close button (×)
+                draw_glass_button(ui, "btn_close", close_x, btn_y, close_w, btn_h, focused, true)
+                local cx = close_x + close_w * 0.5
+                local cy = btn_y + btn_h * 0.5
+                local r = 4.0
+                ui:line(cx - r + 0.8, cy - r + 0.8, cx + r + 0.8, cy + r + 0.8, { thickness = 1.7, color = "#00000066" })
+                ui:line(cx + r + 0.8, cy - r + 0.8, cx - r + 0.8, cy + r + 0.8, { thickness = 1.7, color = "#00000066" })
+                ui:line(cx - r, cy - r, cx + r, cy + r, { thickness = 1.7, color = "#ffffffff" })
+                ui:line(cx + r, cy - r, cx - r, cy + r, { thickness = 1.7, color = "#ffffffff" })
+                ui:hit("btn_close", close_x, btn_y, close_w, btn_h, {
+                    on_click = function()
+                        win:close()
+                    end,
+                })
+            end
         end
     end,
 }
@@ -295,6 +303,14 @@ end)
 
 sand.bind("alt+shift", "d", function()
     sand.set_layout("dwindle")
+end)
+
+sand.bind("alt+shift", "s", function()
+    sand.set_layout("stage")
+end)
+
+sand.bind("alt+shift", "f", function()
+    sand.set_layout("floating")
 end)
 
 sand.bind("alt+shift", "m", function()
