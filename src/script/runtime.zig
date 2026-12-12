@@ -1,0 +1,171 @@
+//! Atomic configuration runtime: manages the active `Config` and `ScriptEngine`,
+//! performs safe hot reloads with rollback on error, and defers reloads triggered
+//! from inside active script callbacks.
+
+const std = @import("std");
+const config_mod = @import("../config.zig");
+const engine_mod = @import("engine.zig");
+
+const Config = config_mod.Config;
+const CallbackRef = engine_mod.CallbackRef;
+const HookEvent = engine_mod.HookEvent;
+const HostApi = engine_mod.HostApi;
+const ScriptEngine = engine_mod.ScriptEngine;
+
+pub const ConfigRuntime = struct {
+    gpa: std.mem.Allocator,
+    host: HostApi,
+    factory: ScriptEngine.Factory,
+    config: Config,
+    engine: ?ScriptEngine = null,
+    config_path: ?[]u8 = null,
+    in_script_call: u32 = 0,
+    reload_pending: bool = false,
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        host: HostApi,
+        factory: ScriptEngine.Factory,
+    ) !ConfigRuntime {
+        return .{
+            .gpa = gpa,
+            .host = host,
+            .factory = factory,
+            .config = try Config.initDefault(gpa),
+        };
+    }
+
+    pub fn deinit(self: *ConfigRuntime) void {
+        self.config.deinit();
+        if (self.engine) |eng| eng.deinit();
+        if (self.config_path) |p| self.gpa.free(p);
+    }
+
+    pub fn setConfigPath(self: *ConfigRuntime, path: []const u8) !void {
+        const duped = try self.gpa.dupe(u8, path);
+        if (self.config_path) |old| self.gpa.free(old);
+        self.config_path = duped;
+    }
+
+    /// Loads configuration from `path` into a fresh engine & config.
+    /// On any syntax/runtime/validation error, destroys the candidate state
+    /// and preserves the currently active configuration and engine untouched.
+    pub fn loadFile(self: *ConfigRuntime, path: []const u8) !void {
+        try self.setConfigPath(path);
+        return self.loadSource(.{ .file = path });
+    }
+
+    /// Loads configuration from an in-memory Lua string (primarily for tests).
+    /// Preserves the previous configuration and engine if loading fails.
+    pub fn loadString(self: *ConfigRuntime, source: []const u8, chunk_name: []const u8) !void {
+        return self.loadSource(.{ .string = .{ .source = source, .name = chunk_name } });
+    }
+
+    /// Requests a reload from `self.config_path`.
+    /// If invoked re-entrantly from inside a script callback (e.g. `sand.reload()`),
+    /// defers the actual state swap until the active script call unwinds.
+    pub fn requestReload(self: *ConfigRuntime) void {
+        if (self.in_script_call > 0) {
+            self.reload_pending = true;
+            return;
+        }
+        self.performReload();
+    }
+
+    fn performReload(self: *ConfigRuntime) void {
+        self.reload_pending = false;
+        const path = self.config_path orelse {
+            self.host.log(.info, "sandwm: reload requested, no config file configured");
+            return;
+        };
+        if (!config_mod.fileExists(path)) {
+            self.host.log(.warn, "sandwm: config file missing during reload, keeping active config");
+            return;
+        }
+        self.loadSource(.{ .file = path }) catch {
+            // Error details were already logged by `loadSource`; previous state remains intact.
+            return;
+        };
+        self.host.log(.info, "sandwm: configuration reloaded successfully");
+    }
+
+    const Source = union(enum) {
+        file: []const u8,
+        string: struct {
+            source: []const u8,
+            name: []const u8,
+        },
+    };
+
+    fn loadSource(self: *ConfigRuntime, source: Source) !void {
+        const new_engine = try self.factory(self.gpa, self.host);
+        errdefer new_engine.deinit();
+
+        var new_config = try Config.initEmpty(self.gpa);
+        errdefer new_config.deinit();
+
+        var err_buf: [1024]u8 = undefined;
+        const result = switch (source) {
+            .file => |path| new_engine.loadFile(path, &new_config, &err_buf),
+            .string => |s| new_engine.loadString(s.source, s.name, &new_config, &err_buf),
+        };
+
+        switch (result) {
+            .ok => {},
+            .err => |msg| {
+                var log_buf: [1200]u8 = undefined;
+                const formatted = std.fmt.bufPrint(
+                    &log_buf,
+                    "sandwm: config error (rolled back to previous config): {s}",
+                    .{msg},
+                ) catch msg;
+                self.host.log(.err, formatted);
+                return error.ConfigLoadFailed;
+            },
+        }
+
+        new_config.engine = new_engine;
+
+        var old_config = self.config;
+        const old_engine = self.engine;
+
+        self.config = new_config;
+        self.engine = new_engine;
+
+        old_config.deinit();
+        if (old_engine) |eng| eng.deinit();
+
+        self.fireHook(.config_reload, null);
+    }
+
+    pub fn callKeybind(self: *ConfigRuntime, ref: CallbackRef) void {
+        const eng = self.engine orelse return;
+        self.in_script_call += 1;
+        eng.callKeybind(ref) catch {};
+        self.in_script_call -= 1;
+
+        if (self.in_script_call == 0 and self.reload_pending) {
+            self.performReload();
+        }
+    }
+
+    pub fn fireHook(self: *ConfigRuntime, event: HookEvent, window_id: ?u64) void {
+        const eng = self.engine orelse return;
+        const refs = self.config.hooks.listFor(event);
+        if (refs.len == 0) return;
+
+        self.in_script_call += 1;
+        for (refs) |ref| {
+            eng.callHook(ref, window_id) catch {};
+        }
+        self.in_script_call -= 1;
+
+        if (self.in_script_call == 0 and self.reload_pending) {
+            self.performReload();
+        }
+    }
+
+    pub fn evalEasing(self: *const ConfigRuntime, t: f32) f32 {
+        return self.config.evalEasing(t);
+    }
+};

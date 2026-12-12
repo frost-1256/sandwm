@@ -1,0 +1,1164 @@
+//! LuaJIT backend implementing the runtime-agnostic `ScriptEngine` interface.
+//!
+//! Only this module imports the LuaJIT C API (`lua.h`, `lauxlib.h`, `lualib.h`).
+
+const std = @import("std");
+const config_mod = @import("../config.zig");
+const engine_mod = @import("engine.zig");
+
+const Config = config_mod.Config;
+const Color = config_mod.Color;
+const BorderColor = config_mod.BorderColor;
+const BuiltinEasing = config_mod.BuiltinEasing;
+const CallbackRef = engine_mod.CallbackRef;
+const HookEvent = engine_mod.HookEvent;
+const HostApi = engine_mod.HostApi;
+const LoadResult = engine_mod.LoadResult;
+const ScriptEngine = engine_mod.ScriptEngine;
+const ScriptError = engine_mod.ScriptError;
+
+const lua = @cImport({
+    @cInclude("lua.h");
+    @cInclude("lauxlib.h");
+    @cInclude("lualib.h");
+});
+
+const WINDOW_METATABLE: [:0]const u8 = "sandwm.Window";
+
+var engine_registry_key: u8 = 0;
+
+const WinUserdata = extern struct {
+    id: u64,
+};
+
+pub const LuaJitEngine = struct {
+    gpa: std.mem.Allocator,
+    L: *lua.lua_State,
+    host: HostApi,
+    current_load_config: ?*Config = null,
+    style_proxy_ref: c_int = lua.LUA_NOREF,
+    style_values_ref: c_int = lua.LUA_NOREF,
+    animations_proxy_ref: c_int = lua.LUA_NOREF,
+    animations_values_ref: c_int = lua.LUA_NOREF,
+
+    pub fn create(gpa: std.mem.Allocator, host: HostApi) !ScriptEngine {
+        const self = try init(gpa, host);
+        return self.interface();
+    }
+
+    pub fn init(gpa: std.mem.Allocator, host: HostApi) !*LuaJitEngine {
+        const self = try gpa.create(LuaJitEngine);
+        errdefer gpa.destroy(self);
+
+        const L = lua.luaL_newstate() orelse return error.LuaStateCreateFailed;
+        errdefer lua.lua_close(L);
+
+        self.* = .{
+            .gpa = gpa,
+            .L = L,
+            .host = host,
+        };
+
+        lua.luaL_openlibs(L);
+
+        // Store `*LuaJitEngine` in registry under a unique sentinel pointer key.
+        lua.lua_pushlightuserdata(L, &engine_registry_key);
+        lua.lua_pushlightuserdata(L, self);
+        lua.lua_settable(L, lua.LUA_REGISTRYINDEX);
+
+        self.initWindowMetatable();
+        self.initSandGlobal();
+
+        return self;
+    }
+
+    pub fn deinit(self: *LuaJitEngine) void {
+        lua.lua_close(self.L);
+        self.gpa.destroy(self);
+    }
+
+    pub fn interface(self: *LuaJitEngine) ScriptEngine {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    const vtable = ScriptEngine.VTable{
+        .deinit = vtDeinit,
+        .loadFile = vtLoadFile,
+        .loadString = vtLoadString,
+        .callKeybind = vtCallKeybind,
+        .callHook = vtCallHook,
+        .callEasing = vtCallEasing,
+    };
+
+    fn vtDeinit(ptr: *anyopaque) void {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        self.deinit();
+    }
+
+    fn vtLoadFile(
+        ptr: *anyopaque,
+        path: []const u8,
+        config: *Config,
+        error_buf: []u8,
+    ) LoadResult {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.loadFile(path, config, error_buf);
+    }
+
+    fn vtLoadString(
+        ptr: *anyopaque,
+        source: []const u8,
+        chunk_name: []const u8,
+        config: *Config,
+        error_buf: []u8,
+    ) LoadResult {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.loadString(source, chunk_name, config, error_buf);
+    }
+
+    fn vtCallKeybind(ptr: *anyopaque, ref: CallbackRef) ScriptError!void {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.callKeybind(ref);
+    }
+
+    fn vtCallHook(ptr: *anyopaque, ref: CallbackRef, window_id: ?u64) ScriptError!void {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.callHook(ref, window_id);
+    }
+
+    fn vtCallEasing(ptr: *anyopaque, ref: CallbackRef, t: f32) ScriptError!f32 {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.callEasing(ref, t);
+    }
+
+    pub fn loadFile(
+        self: *LuaJitEngine,
+        path: []const u8,
+        config: *Config,
+        error_buf: []u8,
+    ) LoadResult {
+        const path_z = self.gpa.dupeZ(u8, path) catch {
+            return .{ .err = copyErrorMsg(error_buf, "out of memory preparing config path") };
+        };
+        defer self.gpa.free(path_z);
+
+        self.prependPackagePath(std.fs.path.dirname(path) orelse ".");
+
+        self.current_load_config = config;
+        defer self.current_load_config = null;
+
+        const errfunc_idx = pushTracebackHandler(self.L);
+        const load_rc = lua.luaL_loadfile(self.L, path_z.ptr);
+        if (load_rc != 0) {
+            const msg = popLuaError(self.L, error_buf);
+            luaPop(self.L, 1); // pop traceback handler
+            return .{ .err = msg };
+        }
+
+        const call_rc = lua.lua_pcall(self.L, 0, 0, errfunc_idx);
+        if (call_rc != 0) {
+            const msg = popLuaError(self.L, error_buf);
+            luaPop(self.L, 1); // pop traceback handler
+            return .{ .err = msg };
+        }
+
+        luaPop(self.L, 1); // pop traceback handler
+        return .ok;
+    }
+
+    pub fn loadString(
+        self: *LuaJitEngine,
+        source: []const u8,
+        chunk_name: []const u8,
+        config: *Config,
+        error_buf: []u8,
+    ) LoadResult {
+        const name_z = self.gpa.dupeZ(u8, chunk_name) catch {
+            return .{ .err = copyErrorMsg(error_buf, "out of memory preparing chunk name") };
+        };
+        defer self.gpa.free(name_z);
+
+        self.current_load_config = config;
+        defer self.current_load_config = null;
+
+        const errfunc_idx = pushTracebackHandler(self.L);
+        const load_rc = lua.luaL_loadbuffer(self.L, source.ptr, source.len, name_z.ptr);
+        if (load_rc != 0) {
+            const msg = popLuaError(self.L, error_buf);
+            luaPop(self.L, 1);
+            return .{ .err = msg };
+        }
+
+        const call_rc = lua.lua_pcall(self.L, 0, 0, errfunc_idx);
+        if (call_rc != 0) {
+            const msg = popLuaError(self.L, error_buf);
+            luaPop(self.L, 1);
+            return .{ .err = msg };
+        }
+
+        luaPop(self.L, 1);
+        return .ok;
+    }
+
+    pub fn callKeybind(self: *LuaJitEngine, ref: CallbackRef) ScriptError!void {
+        const L = self.L;
+        const errfunc_idx = pushTracebackHandler(L);
+        lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, ref.id);
+        if (lua.lua_type(L, -1) != lua.LUA_TFUNCTION) {
+            luaPop(L, 2);
+            return error.ScriptExecutionFailed;
+        }
+        if (lua.lua_pcall(L, 0, 0, errfunc_idx) != 0) {
+            var buf: [512]u8 = undefined;
+            const msg = popLuaError(L, &buf);
+            luaPop(L, 1);
+            self.host.log(.err, msg);
+            return error.ScriptExecutionFailed;
+        }
+        luaPop(L, 1);
+    }
+
+    pub fn callHook(self: *LuaJitEngine, ref: CallbackRef, window_id: ?u64) ScriptError!void {
+        const L = self.L;
+        const errfunc_idx = pushTracebackHandler(L);
+        lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, ref.id);
+        if (lua.lua_type(L, -1) != lua.LUA_TFUNCTION) {
+            luaPop(L, 2);
+            return error.ScriptExecutionFailed;
+        }
+
+        var nargs: c_int = 0;
+        if (window_id) |wid| {
+            pushWindowUserdata(L, wid);
+            nargs = 1;
+        }
+
+        if (lua.lua_pcall(L, nargs, 0, errfunc_idx) != 0) {
+            var buf: [512]u8 = undefined;
+            const msg = popLuaError(L, &buf);
+            luaPop(L, 1);
+            self.host.log(.err, msg);
+            return error.ScriptExecutionFailed;
+        }
+        luaPop(L, 1);
+    }
+
+    pub fn callEasing(self: *LuaJitEngine, ref: CallbackRef, t: f32) ScriptError!f32 {
+        const L = self.L;
+        lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, ref.id);
+        if (lua.lua_type(L, -1) != lua.LUA_TFUNCTION) {
+            luaPop(L, 1);
+            return error.ScriptExecutionFailed;
+        }
+
+        lua.lua_pushnumber(L, @floatCast(t));
+        if (lua.lua_pcall(L, 1, 1, 0) != 0) {
+            var buf: [512]u8 = undefined;
+            const msg = popLuaError(L, &buf);
+            self.host.log(.err, msg);
+            return error.ScriptExecutionFailed;
+        }
+
+        if (lua.lua_type(L, -1) != lua.LUA_TNUMBER) {
+            luaPop(L, 1);
+            return error.InvalidReturnValue;
+        }
+        const res = lua.lua_tonumber(L, -1);
+        luaPop(L, 1);
+        if (std.math.isNan(res) or std.math.isInf(res)) {
+            return error.InvalidReturnValue;
+        }
+        return @floatCast(res);
+    }
+
+    fn prependPackagePath(self: *LuaJitEngine, dir: []const u8) void {
+        const L = self.L;
+        lua.lua_getfield(L, lua.LUA_GLOBALSINDEX, "package");
+        if (lua.lua_type(L, -1) != lua.LUA_TTABLE) {
+            luaPop(L, 1);
+            return;
+        }
+        lua.lua_getfield(L, -1, "path");
+        const existing = luaToSlice(L, -1) orelse "";
+        const updated = std.fmt.allocPrint(
+            self.gpa,
+            "{s}/?.lua;{s}/?/init.lua;{s}",
+            .{ dir, dir, existing },
+        ) catch {
+            luaPop(L, 2);
+            return;
+        };
+        defer self.gpa.free(updated);
+
+        luaPop(L, 1); // pop old package.path
+        luaPushSlice(L, updated);
+        lua.lua_setfield(L, -2, "path");
+        luaPop(L, 1); // pop package
+    }
+
+    fn initWindowMetatable(self: *LuaJitEngine) void {
+        const L = self.L;
+        _ = lua.luaL_newmetatable(L, WINDOW_METATABLE.ptr);
+        lua.lua_pushcclosure(L, luaWindowIndex, 0);
+        lua.lua_setfield(L, -2, "__index");
+        luaPop(L, 1);
+    }
+
+    fn initSandGlobal(self: *LuaJitEngine) void {
+        const L = self.L;
+
+        // Backing tables and proxy tables for `sand.style` and `sand.animations`.
+        lua.lua_createtable(L, 0, 12);
+        self.style_values_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+
+        lua.lua_createtable(L, 0, 4);
+        self.animations_values_ref = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+
+        self.style_proxy_ref = createSectionProxy(L, luaStyleProxyIndex, luaStyleProxyNewIndex);
+        self.animations_proxy_ref = createSectionProxy(
+            L,
+            luaAnimationsProxyIndex,
+            luaAnimationsProxyNewIndex,
+        );
+
+        // Build `sand` global table.
+        lua.lua_createtable(L, 0, 16);
+
+        registerFn(L, "bind", luaSandBind);
+        registerFn(L, "on", luaSandOn);
+        registerFn(L, "register_layout", luaSandRegisterLayout);
+        registerFn(L, "setup", luaSandSetup);
+        registerFn(L, "quit", luaSandQuit);
+        registerFn(L, "reload", luaSandReload);
+        registerFn(L, "spawn", luaSandSpawn);
+        registerFn(L, "focus_next", luaSandFocusNext);
+        registerFn(L, "focus_prev", luaSandFocusPrev);
+        registerFn(L, "close_focused", luaSandCloseFocused);
+
+        // Attach metatable for `sand.style = ...`, `sand.animations = ...`, `sand.layout = ...`.
+        lua.lua_createtable(L, 0, 2);
+        lua.lua_pushcclosure(L, luaSandIndex, 0);
+        lua.lua_setfield(L, -2, "__index");
+        lua.lua_pushcclosure(L, luaSandNewIndex, 0);
+        lua.lua_setfield(L, -2, "__newindex");
+        _ = lua.lua_setmetatable(L, -2);
+
+        lua.lua_setfield(L, lua.LUA_GLOBALSINDEX, "sand");
+    }
+};
+
+fn createSectionProxy(
+    L: *lua.lua_State,
+    index_fn: lua.lua_CFunction,
+    newindex_fn: lua.lua_CFunction,
+) c_int {
+    lua.lua_createtable(L, 0, 0);
+    lua.lua_createtable(L, 0, 2);
+    lua.lua_pushcclosure(L, index_fn, 0);
+    lua.lua_setfield(L, -2, "__index");
+    lua.lua_pushcclosure(L, newindex_fn, 0);
+    lua.lua_setfield(L, -2, "__newindex");
+    _ = lua.lua_setmetatable(L, -2);
+    return lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+}
+
+fn registerFn(L: *lua.lua_State, name: [:0]const u8, func: lua.lua_CFunction) void {
+    lua.lua_pushcclosure(L, func, 0);
+    lua.lua_setfield(L, -2, name.ptr);
+}
+
+fn getEngine(L: *lua.lua_State) *LuaJitEngine {
+    lua.lua_pushlightuserdata(L, &engine_registry_key);
+    lua.lua_gettable(L, lua.LUA_REGISTRYINDEX);
+    const ptr = lua.lua_touserdata(L, -1);
+    luaPop(L, 1);
+    return @ptrCast(@alignCast(ptr.?));
+}
+
+fn requireLoadConfig(L: *lua.lua_State, engine: *LuaJitEngine) *Config {
+    return engine.current_load_config orelse {
+        _ = raiseLuaError(L, "configuration cannot be modified outside top-level loading", .{});
+        unreachable;
+    };
+}
+
+fn luaPop(L: *lua.lua_State, n: c_int) void {
+    lua.lua_settop(L, -n - 1);
+}
+
+fn luaToSlice(L: *lua.lua_State, idx: c_int) ?[]const u8 {
+    if (lua.lua_type(L, idx) != lua.LUA_TSTRING) return null;
+    var len: usize = 0;
+    const ptr = lua.lua_tolstring(L, idx, &len);
+    if (ptr == null) return null;
+    return ptr[0..len];
+}
+
+fn luaPushSlice(L: *lua.lua_State, s: []const u8) void {
+    lua.lua_pushlstring(L, s.ptr, s.len);
+}
+
+fn raiseLuaError(L: *lua.lua_State, comptime fmt: []const u8, args: anytype) c_int {
+    var buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt, args) catch "script error";
+    luaPushSlice(L, msg);
+    return lua.lua_error(L);
+}
+
+fn copyErrorMsg(error_buf: []u8, msg: []const u8) []const u8 {
+    if (error_buf.len == 0) return "";
+    const n = @min(error_buf.len, msg.len);
+    @memcpy(error_buf[0..n], msg[0..n]);
+    return error_buf[0..n];
+}
+
+fn popLuaError(L: *lua.lua_State, error_buf: []u8) []const u8 {
+    const raw = blk: {
+        var len: usize = 0;
+        const ptr = lua.lua_tolstring(L, -1, &len);
+        if (ptr == null) break :blk "unknown lua error";
+        break :blk ptr[0..len];
+    };
+    const copied = copyErrorMsg(error_buf, raw);
+    luaPop(L, 1);
+    return copied;
+}
+
+fn luaTraceback(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const msg = lua.lua_tolstring(state, 1, null);
+    if (msg != null) {
+        lua.lua_getfield(state, lua.LUA_GLOBALSINDEX, "debug");
+        if (lua.lua_type(state, -1) == lua.LUA_TTABLE) {
+            lua.lua_getfield(state, -1, "traceback");
+            if (lua.lua_type(state, -1) == lua.LUA_TFUNCTION) {
+                lua.lua_pushvalue(state, 1);
+                lua.lua_pushinteger(state, 2);
+                lua.lua_call(state, 2, 1);
+                return 1;
+            }
+            luaPop(state, 1);
+        }
+        luaPop(state, 1);
+    }
+    return 1;
+}
+
+fn pushTracebackHandler(L: *lua.lua_State) c_int {
+    lua.lua_pushcclosure(L, luaTraceback, 0);
+    return lua.lua_gettop(L);
+}
+
+// ============================================================================
+// `sand` metatable & `sand.setup`
+// ============================================================================
+
+fn luaSandIndex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const key = luaToSlice(state, 2) orelse {
+        lua.lua_pushnil(state);
+        return 1;
+    };
+
+    if (std.mem.eql(u8, key, "style")) {
+        lua.lua_rawgeti(state, lua.LUA_REGISTRYINDEX, engine.style_proxy_ref);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "animations")) {
+        lua.lua_rawgeti(state, lua.LUA_REGISTRYINDEX, engine.animations_proxy_ref);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "layout")) {
+        if (engine.current_load_config) |cfg| {
+            luaPushSlice(state, cfg.layout.default_layout);
+        } else {
+            luaPushSlice(state, "dwindle");
+        }
+        return 1;
+    }
+
+    lua.lua_pushnil(state);
+    return 1;
+}
+
+fn luaSandNewIndex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const key = luaToSlice(state, 2) orelse {
+        lua.lua_rawset(state, 1);
+        return 0;
+    };
+
+    if (std.mem.eql(u8, key, "style")) {
+        const cfg = requireLoadConfig(state, engine);
+        applyStyleTable(state, engine, cfg, 3);
+        return 0;
+    }
+    if (std.mem.eql(u8, key, "animations")) {
+        const cfg = requireLoadConfig(state, engine);
+        applyAnimationsTable(state, engine, cfg, 3);
+        return 0;
+    }
+    if (std.mem.eql(u8, key, "layout")) {
+        const cfg = requireLoadConfig(state, engine);
+        applyLayoutName(state, cfg, 3);
+        return 0;
+    }
+
+    lua.lua_rawset(state, 1);
+    return 0;
+}
+
+fn luaStyleProxyIndex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    lua.lua_rawgeti(state, lua.LUA_REGISTRYINDEX, engine.style_values_ref);
+    lua.lua_pushvalue(state, 2);
+    lua.lua_rawget(state, -2);
+    return 1;
+}
+
+fn luaStyleProxyNewIndex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const cfg = requireLoadConfig(state, engine);
+    const key = luaToSlice(state, 2) orelse return raiseLuaError(state, "style key must be a string", .{});
+
+    applyStyleField(state, cfg, key, 3);
+
+    lua.lua_rawgeti(state, lua.LUA_REGISTRYINDEX, engine.style_values_ref);
+    lua.lua_pushvalue(state, 2);
+    lua.lua_pushvalue(state, 3);
+    lua.lua_rawset(state, -3);
+    luaPop(state, 1);
+    return 0;
+}
+
+fn luaAnimationsProxyIndex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    lua.lua_rawgeti(state, lua.LUA_REGISTRYINDEX, engine.animations_values_ref);
+    lua.lua_pushvalue(state, 2);
+    lua.lua_rawget(state, -2);
+    return 1;
+}
+
+fn luaAnimationsProxyNewIndex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const cfg = requireLoadConfig(state, engine);
+    const key = luaToSlice(state, 2) orelse return raiseLuaError(state, "animations key must be a string", .{});
+
+    applyAnimationField(state, cfg, key, 3);
+
+    lua.lua_rawgeti(state, lua.LUA_REGISTRYINDEX, engine.animations_values_ref);
+    lua.lua_pushvalue(state, 2);
+    lua.lua_pushvalue(state, 3);
+    lua.lua_rawset(state, -3);
+    luaPop(state, 1);
+    return 0;
+}
+
+fn luaSandSetup(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const cfg = requireLoadConfig(state, engine);
+
+    if (lua.lua_type(state, 1) != lua.LUA_TTABLE) {
+        return raiseLuaError(state, "sand.setup expects a table", .{});
+    }
+
+    lua.lua_getfield(state, 1, "style");
+    if (lua.lua_type(state, -1) != lua.LUA_TNIL) {
+        applyStyleTable(state, engine, cfg, lua.lua_gettop(state));
+    }
+    luaPop(state, 1);
+
+    lua.lua_getfield(state, 1, "animations");
+    if (lua.lua_type(state, -1) != lua.LUA_TNIL) {
+        applyAnimationsTable(state, engine, cfg, lua.lua_gettop(state));
+    }
+    luaPop(state, 1);
+
+    lua.lua_getfield(state, 1, "layout");
+    if (lua.lua_type(state, -1) != lua.LUA_TNIL) {
+        applyLayoutName(state, cfg, lua.lua_gettop(state));
+    }
+    luaPop(state, 1);
+
+    return 0;
+}
+
+// ============================================================================
+// Style / Animation / Layout Parsers
+// ============================================================================
+
+fn applyLayoutName(L: *lua.lua_State, cfg: *Config, idx: c_int) void {
+    const name = luaToSlice(L, idx) orelse {
+        _ = raiseLuaError(L, "sand.layout must be a string", .{});
+        return;
+    };
+    if (name.len == 0) {
+        _ = raiseLuaError(L, "sand.layout cannot be empty", .{});
+        return;
+    }
+    cfg.layout.setDefaultLayout(cfg.gpa, name) catch {
+        _ = raiseLuaError(L, "out of memory setting layout", .{});
+    };
+}
+
+fn applyStyleTable(L: *lua.lua_State, engine: *LuaJitEngine, cfg: *Config, table_idx: c_int) void {
+    if (lua.lua_type(L, table_idx) != lua.LUA_TTABLE) {
+        _ = raiseLuaError(L, "sand.style must be a table", .{});
+        return;
+    }
+
+    const abs_idx = toAbsIndex(L, table_idx);
+    lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, engine.style_values_ref);
+    const backing_idx = lua.lua_gettop(L);
+
+    lua.lua_pushnil(L);
+    while (lua.lua_next(L, abs_idx) != 0) {
+        const key = luaToSlice(L, -2) orelse {
+            luaPop(L, 3);
+            _ = raiseLuaError(L, "sand.style keys must be strings", .{});
+            return;
+        };
+        applyStyleField(L, cfg, key, lua.lua_gettop(L));
+
+        lua.lua_pushvalue(L, -2);
+        lua.lua_pushvalue(L, -2);
+        lua.lua_rawset(L, backing_idx);
+        luaPop(L, 1); // pop value, keep key for lua_next
+    }
+    luaPop(L, 1); // pop backing table
+}
+
+fn applyStyleField(L: *lua.lua_State, cfg: *Config, key: []const u8, val_idx: c_int) void {
+    if (std.mem.eql(u8, key, "gaps_in")) {
+        cfg.style.gaps_in = readNonNegInt(L, val_idx, "style.gaps_in");
+    } else if (std.mem.eql(u8, key, "gaps_out")) {
+        cfg.style.gaps_out = readNonNegInt(L, val_idx, "style.gaps_out");
+    } else if (std.mem.eql(u8, key, "border_width")) {
+        cfg.style.border_width = readNonNegInt(L, val_idx, "style.border_width");
+    } else if (std.mem.eql(u8, key, "border_radius")) {
+        cfg.style.border_radius = readNonNegFloat(L, val_idx, "style.border_radius");
+    } else if (std.mem.eql(u8, key, "border_active")) {
+        cfg.style.border_active = readBorderColor(L, val_idx, "style.border_active");
+    } else if (std.mem.eql(u8, key, "border_inactive")) {
+        cfg.style.border_inactive = readBorderColor(L, val_idx, "style.border_inactive");
+    } else if (std.mem.eql(u8, key, "opacity_active")) {
+        cfg.style.opacity_active = readUnitFloat(L, val_idx, "style.opacity_active");
+    } else if (std.mem.eql(u8, key, "opacity_inactive")) {
+        cfg.style.opacity_inactive = readUnitFloat(L, val_idx, "style.opacity_inactive");
+    } else if (std.mem.eql(u8, key, "blur")) {
+        applyBlurTable(L, cfg, val_idx);
+    } else if (std.mem.eql(u8, key, "shadow")) {
+        applyShadowTable(L, cfg, val_idx);
+    }
+}
+
+fn applyBlurTable(L: *lua.lua_State, cfg: *Config, table_idx: c_int) void {
+    if (lua.lua_type(L, table_idx) != lua.LUA_TTABLE) {
+        _ = raiseLuaError(L, "style.blur must be a table", .{});
+        return;
+    }
+    const abs_idx = toAbsIndex(L, table_idx);
+
+    lua.lua_getfield(L, abs_idx, "enabled");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.style.blur.enabled = readBool(L, -1, "style.blur.enabled");
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "radius");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.style.blur.radius = readNonNegFloat(L, -1, "style.blur.radius");
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "passes");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.style.blur.passes = @intCast(readNonNegInt(L, -1, "style.blur.passes"));
+    }
+    luaPop(L, 1);
+}
+
+fn applyShadowTable(L: *lua.lua_State, cfg: *Config, table_idx: c_int) void {
+    if (lua.lua_type(L, table_idx) != lua.LUA_TTABLE) {
+        _ = raiseLuaError(L, "style.shadow must be a table", .{});
+        return;
+    }
+    const abs_idx = toAbsIndex(L, table_idx);
+
+    lua.lua_getfield(L, abs_idx, "enabled");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.style.shadow.enabled = readBool(L, -1, "style.shadow.enabled");
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "range");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.style.shadow.range = readNonNegFloat(L, -1, "style.shadow.range");
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "offset_x");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.style.shadow.offset_x = readFloat(L, -1, "style.shadow.offset_x");
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "offset_y");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.style.shadow.offset_y = readFloat(L, -1, "style.shadow.offset_y");
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "color");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.style.shadow.color = readColor(L, -1, "style.shadow.color");
+    }
+    luaPop(L, 1);
+}
+
+fn applyAnimationsTable(L: *lua.lua_State, engine: *LuaJitEngine, cfg: *Config, table_idx: c_int) void {
+    if (lua.lua_type(L, table_idx) != lua.LUA_TTABLE) {
+        _ = raiseLuaError(L, "sand.animations must be a table", .{});
+        return;
+    }
+
+    const abs_idx = toAbsIndex(L, table_idx);
+    lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, engine.animations_values_ref);
+    const backing_idx = lua.lua_gettop(L);
+
+    lua.lua_pushnil(L);
+    while (lua.lua_next(L, abs_idx) != 0) {
+        const key = luaToSlice(L, -2) orelse {
+            luaPop(L, 3);
+            _ = raiseLuaError(L, "sand.animations keys must be strings", .{});
+            return;
+        };
+        applyAnimationField(L, cfg, key, lua.lua_gettop(L));
+
+        lua.lua_pushvalue(L, -2);
+        lua.lua_pushvalue(L, -2);
+        lua.lua_rawset(L, backing_idx);
+        luaPop(L, 1);
+    }
+    luaPop(L, 1);
+}
+
+fn applyAnimationField(L: *lua.lua_State, cfg: *Config, key: []const u8, val_idx: c_int) void {
+    if (std.mem.eql(u8, key, "enabled")) {
+        cfg.animations.enabled = readBool(L, val_idx, "animations.enabled");
+    } else if (std.mem.eql(u8, key, "duration_ms")) {
+        cfg.animations.duration_ms = @intCast(readNonNegInt(L, val_idx, "animations.duration_ms"));
+    } else if (std.mem.eql(u8, key, "easing")) {
+        const t = lua.lua_type(L, val_idx);
+        if (t == lua.LUA_TSTRING) {
+            const name = luaToSlice(L, val_idx).?;
+            const builtin = BuiltinEasing.fromString(name) orelse {
+                _ = raiseLuaError(L, "unknown animation easing '{s}'", .{name});
+                return;
+            };
+            cfg.animations.easing = .{ .builtin = builtin };
+        } else if (t == lua.LUA_TFUNCTION) {
+            lua.lua_pushvalue(L, val_idx);
+            const ref_id = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+            cfg.animations.easing = .{ .custom = .{ .id = ref_id } };
+        } else {
+            _ = raiseLuaError(L, "animations.easing must be a string or function", .{});
+        }
+    }
+}
+
+fn readBool(L: *lua.lua_State, idx: c_int, field: []const u8) bool {
+    if (lua.lua_type(L, idx) != lua.LUA_TBOOLEAN) {
+        _ = raiseLuaError(L, "{s} must be a boolean", .{field});
+        unreachable;
+    }
+    return lua.lua_toboolean(L, idx) != 0;
+}
+
+fn readFloat(L: *lua.lua_State, idx: c_int, field: []const u8) f32 {
+    if (lua.lua_type(L, idx) != lua.LUA_TNUMBER) {
+        _ = raiseLuaError(L, "{s} must be a number", .{field});
+        unreachable;
+    }
+    const v = lua.lua_tonumber(L, idx);
+    if (std.math.isNan(v) or std.math.isInf(v)) {
+        _ = raiseLuaError(L, "{s} must be a finite number", .{field});
+        unreachable;
+    }
+    return @floatCast(v);
+}
+
+fn readNonNegFloat(L: *lua.lua_State, idx: c_int, field: []const u8) f32 {
+    const v = readFloat(L, idx, field);
+    if (v < 0.0) {
+        _ = raiseLuaError(L, "{s} must be >= 0", .{field});
+        unreachable;
+    }
+    return v;
+}
+
+fn readUnitFloat(L: *lua.lua_State, idx: c_int, field: []const u8) f32 {
+    const v = readFloat(L, idx, field);
+    if (v < 0.0 or v > 1.0) {
+        _ = raiseLuaError(L, "{s} must be between 0.0 and 1.0", .{field});
+        unreachable;
+    }
+    return v;
+}
+
+fn readNonNegInt(L: *lua.lua_State, idx: c_int, field: []const u8) i32 {
+    if (lua.lua_type(L, idx) != lua.LUA_TNUMBER) {
+        _ = raiseLuaError(L, "{s} must be an integer", .{field});
+        unreachable;
+    }
+    const v = lua.lua_tonumber(L, idx);
+    if (std.math.isNan(v) or v < 0.0 or v > @as(f64, @floatFromInt(std.math.maxInt(i32)))) {
+        _ = raiseLuaError(L, "{s} must be a non-negative 32-bit integer", .{field});
+        unreachable;
+    }
+    return @intFromFloat(v);
+}
+
+fn readColor(L: *lua.lua_State, idx: c_int, field: []const u8) Color {
+    const s = luaToSlice(L, idx) orelse {
+        _ = raiseLuaError(L, "{s} must be a hex color string (#rrggbb or #rrggbbaa)", .{field});
+        unreachable;
+    };
+    return Color.fromHex(s) catch {
+        _ = raiseLuaError(L, "{s} has invalid hex color '{s}'", .{ field, s });
+        unreachable;
+    };
+}
+
+fn readBorderColor(L: *lua.lua_State, idx: c_int, field: []const u8) BorderColor {
+    const t = lua.lua_type(L, idx);
+    if (t == lua.LUA_TSTRING) {
+        return .{ .solid = readColor(L, idx, field) };
+    }
+    if (t != lua.LUA_TTABLE) {
+        _ = raiseLuaError(L, "{s} must be a hex string or gradient table", .{field});
+        unreachable;
+    }
+
+    const abs_idx = toAbsIndex(L, idx);
+    var angle_deg: f32 = 0.0;
+
+    lua.lua_getfield(L, abs_idx, "angle_deg");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        angle_deg = readFloat(L, -1, field);
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "angle");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        angle_deg = readFloat(L, -1, field);
+    }
+    luaPop(L, 1);
+
+    // Support both `{ colors = { c1, c2 }, angle = ... }` and `{ c1, c2, angle = ... }`.
+    lua.lua_getfield(L, abs_idx, "colors");
+    const has_colors_field = lua.lua_type(L, -1) != lua.LUA_TNIL;
+    if (has_colors_field) {
+        if (lua.lua_type(L, -1) != lua.LUA_TTABLE) {
+            luaPop(L, 1);
+            _ = raiseLuaError(L, "{s}.colors must be a 2-element table", .{field});
+            unreachable;
+        }
+        const colors_idx = lua.lua_gettop(L);
+        const c1 = readArrayColor(L, colors_idx, 1, field);
+        const c2 = readArrayColor(L, colors_idx, 2, field);
+        luaPop(L, 1);
+        return .{ .gradient = .{ .colors = .{ c1, c2 }, .angle_deg = angle_deg } };
+    }
+    luaPop(L, 1);
+
+    const c1 = readArrayColor(L, abs_idx, 1, field);
+    const c2 = readArrayColor(L, abs_idx, 2, field);
+    return .{ .gradient = .{ .colors = .{ c1, c2 }, .angle_deg = angle_deg } };
+}
+
+fn readArrayColor(L: *lua.lua_State, table_idx: c_int, index: c_int, field: []const u8) Color {
+    lua.lua_rawgeti(L, table_idx, index);
+    defer luaPop(L, 1);
+    return readColor(L, -1, field);
+}
+
+fn toAbsIndex(L: *lua.lua_State, idx: c_int) c_int {
+    if (idx > 0 or idx <= lua.LUA_REGISTRYINDEX) return idx;
+    return lua.lua_gettop(L) + idx + 1;
+}
+
+// ============================================================================
+// `sand.bind`, `sand.on`, `sand.register_layout`
+// ============================================================================
+
+fn luaSandBind(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const cfg = requireLoadConfig(state, engine);
+
+    const mods = parseLuaMods(state, 1);
+
+    const key_name = luaToSlice(state, 2) orelse {
+        return raiseLuaError(state, "sand.bind arg #2 (key) must be a string", .{});
+    };
+    const keysym = config_mod.parseKeysym(key_name) catch {
+        return raiseLuaError(state, "sand.bind unknown keysym '{s}'", .{key_name});
+    };
+
+    if (lua.lua_type(state, 3) != lua.LUA_TFUNCTION) {
+        return raiseLuaError(state, "sand.bind arg #3 (callback) must be a function", .{});
+    }
+    lua.lua_pushvalue(state, 3);
+    const ref_id = lua.luaL_ref(state, lua.LUA_REGISTRYINDEX);
+
+    cfg.addKeybind(mods, keysym, .{ .script_callback = .{ .id = ref_id } }) catch {
+        lua.luaL_unref(state, lua.LUA_REGISTRYINDEX, ref_id);
+        return raiseLuaError(state, "out of memory registering keybind", .{});
+    };
+    return 0;
+}
+
+fn parseLuaMods(L: *lua.lua_State, idx: c_int) u32 {
+    const t = lua.lua_type(L, idx);
+    if (t == lua.LUA_TSTRING) {
+        const s = luaToSlice(L, idx).?;
+        return config_mod.parseModifierString(s) catch {
+            _ = raiseLuaError(L, "unknown modifier in '{s}'", .{s});
+            unreachable;
+        };
+    }
+    if (t == lua.LUA_TTABLE) {
+        const abs_idx = toAbsIndex(L, idx);
+        const len = lua.lua_objlen(L, abs_idx);
+        var mask: u32 = 0;
+        var i: usize = 1;
+        while (i <= len) : (i += 1) {
+            lua.lua_rawgeti(L, abs_idx, @intCast(i));
+            const s = luaToSlice(L, -1) orelse {
+                luaPop(L, 1);
+                _ = raiseLuaError(L, "modifier table entries must be strings", .{});
+                unreachable;
+            };
+            const bit = config_mod.parseModifierToken(s) catch {
+                luaPop(L, 1);
+                _ = raiseLuaError(L, "unknown modifier '{s}'", .{s});
+                unreachable;
+            };
+            luaPop(L, 1);
+            mask |= bit;
+        }
+        return mask;
+    }
+    _ = raiseLuaError(L, "sand.bind arg #1 (mods) must be a string or table", .{});
+    unreachable;
+}
+
+fn luaSandOn(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const cfg = requireLoadConfig(state, engine);
+
+    const event_name = luaToSlice(state, 1) orelse {
+        return raiseLuaError(state, "sand.on arg #1 (event) must be a string", .{});
+    };
+    const event = HookEvent.fromString(event_name) orelse {
+        return raiseLuaError(state, "sand.on unknown event '{s}'", .{event_name});
+    };
+
+    if (lua.lua_type(state, 2) != lua.LUA_TFUNCTION) {
+        return raiseLuaError(state, "sand.on arg #2 (callback) must be a function", .{});
+    }
+    lua.lua_pushvalue(state, 2);
+    const ref_id = lua.luaL_ref(state, lua.LUA_REGISTRYINDEX);
+
+    cfg.hooks.add(cfg.gpa, event, .{ .id = ref_id }) catch {
+        lua.luaL_unref(state, lua.LUA_REGISTRYINDEX, ref_id);
+        return raiseLuaError(state, "out of memory registering event hook", .{});
+    };
+    return 0;
+}
+
+fn luaSandRegisterLayout(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const cfg = requireLoadConfig(state, engine);
+
+    const name = luaToSlice(state, 1) orelse {
+        return raiseLuaError(state, "sand.register_layout arg #1 (name) must be a string", .{});
+    };
+    if (name.len == 0) {
+        return raiseLuaError(state, "sand.register_layout name cannot be empty", .{});
+    }
+    if (lua.lua_type(state, 2) != lua.LUA_TFUNCTION) {
+        return raiseLuaError(state, "sand.register_layout arg #2 (fn) must be a function", .{});
+    }
+
+    lua.lua_pushvalue(state, 2);
+    const ref_id = lua.luaL_ref(state, lua.LUA_REGISTRYINDEX);
+
+    cfg.layout.registerCustom(cfg.gpa, name, .{ .id = ref_id }) catch {
+        lua.luaL_unref(state, lua.LUA_REGISTRYINDEX, ref_id);
+        return raiseLuaError(state, "out of memory registering custom layout", .{});
+    };
+    return 0;
+}
+
+// ============================================================================
+// Built-in Actions & Window Userdata
+// ============================================================================
+
+fn luaSandQuit(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.quit();
+    return 0;
+}
+
+fn luaSandReload(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.reload();
+    return 0;
+}
+
+fn luaSandFocusNext(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.focusNext();
+    return 0;
+}
+
+fn luaSandFocusPrev(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.focusPrev();
+    return 0;
+}
+
+fn luaSandCloseFocused(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.closeFocused();
+    return 0;
+}
+
+fn luaSandSpawn(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+
+    const t = lua.lua_type(state, 1);
+    if (t == lua.LUA_TSTRING) {
+        const cmd = luaToSlice(state, 1).?;
+        engine.host.spawnShell(cmd);
+        return 0;
+    }
+    if (t == lua.LUA_TTABLE) {
+        const len = lua.lua_objlen(state, 1);
+        if (len == 0) {
+            return raiseLuaError(state, "sand.spawn command table cannot be empty", .{});
+        }
+        const argv = engine.gpa.alloc([]const u8, len) catch {
+            return raiseLuaError(state, "out of memory in sand.spawn", .{});
+        };
+        var valid = true;
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            lua.lua_rawgeti(state, 1, @intCast(i + 1));
+            const arg = luaToSlice(state, -1);
+            luaPop(state, 1);
+            if (arg) |s| {
+                argv[i] = s;
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            engine.gpa.free(argv);
+            return raiseLuaError(state, "sand.spawn table entries must all be strings", .{});
+        }
+        engine.host.spawnArgv(argv);
+        engine.gpa.free(argv);
+        return 0;
+    }
+
+    return raiseLuaError(state, "sand.spawn expects a command string or table", .{});
+}
+
+fn pushWindowUserdata(L: *lua.lua_State, window_id: u64) void {
+    const raw = lua.lua_newuserdata(L, @sizeOf(WinUserdata));
+    const ud: *WinUserdata = @ptrCast(@alignCast(raw.?));
+    ud.id = window_id;
+
+    lua.lua_getfield(L, lua.LUA_REGISTRYINDEX, WINDOW_METATABLE.ptr);
+    _ = lua.lua_setmetatable(L, -2);
+}
+
+fn checkWindowUserdata(L: *lua.lua_State, idx: c_int) *WinUserdata {
+    const raw = lua.luaL_checkudata(L, idx, WINDOW_METATABLE.ptr);
+    return @ptrCast(@alignCast(raw.?));
+}
+
+fn luaWindowIndex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    const key = luaToSlice(state, 2) orelse {
+        lua.lua_pushnil(state);
+        return 1;
+    };
+
+    if (std.mem.eql(u8, key, "app_id")) {
+        luaPushSlice(state, engine.host.getWindowAppId(ud.id));
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "title")) {
+        luaPushSlice(state, engine.host.getWindowTitle(ud.id));
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "id")) {
+        lua.lua_pushnumber(state, @floatFromInt(ud.id));
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "close")) {
+        lua.lua_pushcclosure(state, luaWindowClose, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "set_opacity")) {
+        lua.lua_pushcclosure(state, luaWindowSetOpacity, 0);
+        return 1;
+    }
+
+    lua.lua_pushnil(state);
+    return 1;
+}
+
+fn luaWindowClose(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    engine.host.closeWindow(ud.id);
+    return 0;
+}
+
+fn luaWindowSetOpacity(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    if (lua.lua_type(state, 2) != lua.LUA_TNUMBER) {
+        return raiseLuaError(state, "win:set_opacity expects a number", .{});
+    }
+    const raw_alpha = lua.lua_tonumber(state, 2);
+    if (std.math.isNan(raw_alpha)) {
+        return raiseLuaError(state, "win:set_opacity alpha cannot be NaN", .{});
+    }
+    const alpha: f32 = @floatCast(std.math.clamp(raw_alpha, 0.0, 1.0));
+    engine.host.setWindowOpacity(ud.id, alpha);
+    return 0;
+}

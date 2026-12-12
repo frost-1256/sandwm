@@ -7,9 +7,20 @@
 
 const std = @import("std");
 const c = @import("c.zig").c;
+const config_mod = @import("config.zig");
+const engine_mod = @import("script/engine.zig");
+const luajit_mod = @import("script/luajit.zig");
+const runtime_mod = @import("script/runtime.zig");
+const watcher_mod = @import("watcher.zig");
 const input = @import("input.zig");
 const output = @import("output.zig");
 const toplevel = @import("toplevel.zig");
+
+const ConfigRuntime = runtime_mod.ConfigRuntime;
+const HostApi = engine_mod.HostApi;
+const LogLevel = engine_mod.LogLevel;
+const LuaJitEngine = luajit_mod.LuaJitEngine;
+const Watcher = watcher_mod.Watcher;
 
 pub const CursorMode = enum {
     passthrough,
@@ -55,6 +66,7 @@ pub const Server = struct {
     outputs: std.ArrayListUnmanaged(*output.Output) = .{},
     keyboards: std.ArrayListUnmanaged(*input.Keyboard) = .{},
     mapped: std.ArrayListUnmanaged(*toplevel.Toplevel) = .{},
+    toplevels: std.ArrayListUnmanaged(*toplevel.Toplevel) = .{},
 
     focused: ?*toplevel.Toplevel = null,
     cursor_mode: CursorMode = .passthrough,
@@ -69,16 +81,31 @@ pub const Server = struct {
     socket_name: ?[*:0]const u8 = null,
     shutting_down: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, startup_cmd: ?[]const u8) !*Server {
+    runtime: ConfigRuntime = undefined,
+    watcher: ?*Watcher = null,
+    sigint_source: ?*c.wl_event_source = null,
+    sigterm_source: ?*c.wl_event_source = null,
+    sigusr1_source: ?*c.wl_event_source = null,
+    next_toplevel_id: u64 = 1,
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        startup_cmd: ?[]const u8,
+        cli_config_path: ?[]const u8,
+    ) !*Server {
         const self = try gpa.create(Server);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa };
+
+        self.runtime = try ConfigRuntime.init(gpa, self.hostApi(), LuaJitEngine.create);
+        errdefer self.runtime.deinit();
 
         if (startup_cmd) |cmd| {
             self.startup_cmd = try gpa.dupe(u8, cmd);
         }
         errdefer if (self.startup_cmd) |cmd| gpa.free(cmd);
         errdefer {
+            self.toplevels.deinit(gpa);
             self.mapped.deinit(gpa);
             self.outputs.deinit(gpa);
             self.keyboards.deinit(gpa);
@@ -167,6 +194,11 @@ pub const Server = struct {
         self.seat = seat;
 
         self.installListeners();
+        try self.initConfig(cli_config_path);
+        errdefer if (self.watcher) |w| {
+            w.deinit();
+            self.watcher = null;
+        };
 
         const socket = c.wl_display_add_socket_auto(self.display);
         if (socket == null) return error.WaylandSocketCreateFailed;
@@ -226,8 +258,43 @@ pub const Server = struct {
         c.wl_signal_add(&self.seat.events.request_set_selection, &self.request_set_selection);
 
         const loop = c.wl_display_get_event_loop(self.display);
-        _ = c.wl_event_loop_add_signal(loop, c.SIGINT, handleSignal, self);
-        _ = c.wl_event_loop_add_signal(loop, c.SIGTERM, handleSignal, self);
+        self.sigint_source = c.wl_event_loop_add_signal(loop, c.SIGINT, handleSignal, self);
+        self.sigterm_source = c.wl_event_loop_add_signal(loop, c.SIGTERM, handleSignal, self);
+        self.sigusr1_source = c.wl_event_loop_add_signal(loop, c.SIGUSR1, handleReloadSignal, self);
+    }
+
+    fn initConfig(self: *Server, cli_config_path: ?[]const u8) !void {
+        const resolved = try config_mod.resolveConfigPath(self.gpa, cli_config_path);
+        if (resolved) |res| {
+            defer self.gpa.free(res.path);
+            try self.runtime.setConfigPath(res.path);
+
+            if (config_mod.fileExists(res.path)) {
+                log(c.WLR_INFO, "sandwm: loading config from {s}", .{res.path});
+                self.runtime.loadFile(res.path) catch {
+                    log(c.WLR_ERROR, "sandwm: initial config load failed, using built-in defaults", .{});
+                };
+            } else if (res.explicit) {
+                log(c.WLR_ERROR, "sandwm: config file '{s}' not found, using built-in defaults", .{res.path});
+            }
+
+            const loop = c.wl_display_get_event_loop(self.display) orelse return error.EventLoopMissing;
+            self.watcher = Watcher.init(
+                self.gpa,
+                loop,
+                res.path,
+                self,
+                handleConfigFileChanged,
+            ) catch |err| blk: {
+                log(c.WLR_INFO, "sandwm: file watcher not active for '{s}': {s}", .{
+                    res.path,
+                    @errorName(err),
+                });
+                break :blk null;
+            };
+        } else {
+            log(c.WLR_INFO, "sandwm: no init.lua found, using built-in defaults", .{});
+        }
     }
 
     pub fn run(self: *Server) void {
@@ -264,6 +331,11 @@ pub const Server = struct {
         c.wl_list_remove(&self.request_set_cursor.link);
         c.wl_list_remove(&self.request_set_selection.link);
 
+        if (self.watcher) |w| w.deinit();
+        if (self.sigint_source) |s| _ = c.wl_event_source_remove(s);
+        if (self.sigterm_source) |s| _ = c.wl_event_source_remove(s);
+        if (self.sigusr1_source) |s| _ = c.wl_event_source_remove(s);
+
         c.wlr_scene_node_destroy(&self.scene.tree.node);
         c.wlr_xcursor_manager_destroy(self.cursor_manager);
         c.wlr_cursor_destroy(self.cursor);
@@ -272,6 +344,9 @@ pub const Server = struct {
         c.wlr_backend_destroy(self.backend);
         c.wl_display_destroy(self.display);
 
+        self.runtime.deinit();
+
+        self.toplevels.deinit(self.gpa);
         self.mapped.deinit(self.gpa);
         self.outputs.deinit(self.gpa);
         self.keyboards.deinit(self.gpa);
@@ -319,6 +394,29 @@ pub const Server = struct {
             );
         }
         self.focused = t;
+        self.runtime.fireHook(.window_focus, t.id);
+    }
+
+    pub fn allocToplevelId(self: *Server) u64 {
+        const id = self.next_toplevel_id;
+        self.next_toplevel_id += 1;
+        return id;
+    }
+
+    pub fn findToplevelById(self: *const Server, id: u64) ?*toplevel.Toplevel {
+        for (self.toplevels.items) |t| {
+            if (t.id == id) return t;
+        }
+        return null;
+    }
+
+    pub fn removeToplevelRecord(self: *Server, t: *toplevel.Toplevel) void {
+        for (self.toplevels.items, 0..) |item, i| {
+            if (item == t) {
+                _ = self.toplevels.orderedRemove(i);
+                break;
+            }
+        }
     }
 
     /// Remove a toplevel from the MRU list and clear focus if it was focused.
@@ -336,7 +434,7 @@ pub const Server = struct {
         if (self.grabbed == t) self.resetCursorMode();
     }
 
-    /// Alt+Tab: cycle through mapped windows in MRU order.
+    /// Cycle forward through mapped windows.
     pub fn cycleFocus(self: *Server) void {
         const count = self.mapped.items.len;
         if (count == 0) return;
@@ -353,10 +451,59 @@ pub const Server = struct {
         self.focusToplevel(self.mapped.items[next_index]);
     }
 
-    /// Alt+Q: politely ask the focused client to close.
+    /// Cycle backward through mapped windows.
+    pub fn cycleFocusPrev(self: *Server) void {
+        const count = self.mapped.items.len;
+        if (count == 0) return;
+
+        var prev_index: usize = 0;
+        if (self.focused) |focused| {
+            for (self.mapped.items, 0..) |item, i| {
+                if (item == focused) {
+                    prev_index = (i + count - 1) % count;
+                    break;
+                }
+            }
+        }
+        self.focusToplevel(self.mapped.items[prev_index]);
+    }
+
+    /// Politely ask the focused client to close.
     pub fn closeFocused(self: *Server) void {
         if (self.focused) |t| c.wlr_xdg_toplevel_send_close(t.xdg_toplevel);
     }
+
+    pub fn execBuiltinAction(self: *Server, action: config_mod.BuiltinAction) void {
+        switch (action) {
+            .quit => c.wl_display_terminate(self.display),
+            .reload => self.runtime.requestReload(),
+            .focus_next => self.cycleFocus(),
+            .focus_prev => self.cycleFocusPrev(),
+            .close_focused => self.closeFocused(),
+        }
+    }
+
+    pub fn hostApi(self: *Server) HostApi {
+        return .{
+            .ctx = self,
+            .vtable = &host_vtable,
+        };
+    }
+
+    const host_vtable = HostApi.VTable{
+        .quit = hostQuit,
+        .reload = hostReload,
+        .spawnShell = hostSpawnShell,
+        .spawnArgv = hostSpawnArgv,
+        .focusNext = hostFocusNext,
+        .focusPrev = hostFocusPrev,
+        .closeFocused = hostCloseFocused,
+        .getWindowAppId = hostGetWindowAppId,
+        .getWindowTitle = hostGetWindowTitle,
+        .closeWindow = hostCloseWindow,
+        .setWindowOpacity = hostSetWindowOpacity,
+        .log = hostLog,
+    };
 
     pub fn beginInteractive(self: *Server, t: *toplevel.Toplevel, mode: CursorMode, edges: u32) void {
         self.grabbed = t;
@@ -398,6 +545,132 @@ fn handleSignal(signal: c_int, data: ?*anyopaque) callconv(.c) c_int {
     log(c.WLR_INFO, "sandwm: received signal {d}, shutting down", .{signal});
     c.wl_display_terminate(self.display);
     return 0;
+}
+
+fn handleReloadSignal(signal: c_int, data: ?*anyopaque) callconv(.c) c_int {
+    _ = signal;
+    const self: *Server = @ptrCast(@alignCast(data.?));
+    log(c.WLR_INFO, "sandwm: received SIGUSR1, reloading configuration", .{});
+    self.runtime.requestReload();
+    return 0;
+}
+
+fn handleConfigFileChanged(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    log(c.WLR_INFO, "sandwm: configuration file changed, reloading", .{});
+    self.runtime.requestReload();
+}
+
+fn hostQuit(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    c.wl_display_terminate(self.display);
+}
+
+fn hostReload(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.runtime.requestReload();
+}
+
+fn hostSpawnShell(ctx: *anyopaque, cmd: []const u8) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    spawnDetached(self.gpa, &.{ "/bin/sh", "-c", cmd });
+}
+
+fn hostSpawnArgv(ctx: *anyopaque, argv: []const []const u8) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    spawnDetached(self.gpa, argv);
+}
+
+fn hostFocusNext(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.cycleFocus();
+}
+
+fn hostFocusPrev(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.cycleFocusPrev();
+}
+
+fn hostCloseFocused(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.closeFocused();
+}
+
+fn hostGetWindowAppId(ctx: *anyopaque, window_id: u64) []const u8 {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return "";
+    if (t.xdg_toplevel.app_id == null) return "";
+    return std.mem.span(@as([*:0]const u8, @ptrCast(t.xdg_toplevel.app_id)));
+}
+
+fn hostGetWindowTitle(ctx: *anyopaque, window_id: u64) []const u8 {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return "";
+    if (t.xdg_toplevel.title == null) return "";
+    return std.mem.span(@as([*:0]const u8, @ptrCast(t.xdg_toplevel.title)));
+}
+
+fn hostCloseWindow(ctx: *anyopaque, window_id: u64) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return;
+    c.wlr_xdg_toplevel_send_close(t.xdg_toplevel);
+}
+
+fn hostSetWindowOpacity(ctx: *anyopaque, window_id: u64, alpha: f32) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return;
+    t.opacity = std.math.clamp(alpha, 0.0, 1.0);
+}
+
+fn hostLog(ctx: *anyopaque, level: LogLevel, msg: []const u8) void {
+    _ = ctx;
+    const wlr_level: c_int = switch (level) {
+        .err => @intCast(c.WLR_ERROR),
+        .warn => @intCast(c.WLR_ERROR),
+        .info => @intCast(c.WLR_INFO),
+        .debug => @intCast(c.WLR_DEBUG),
+    };
+    log(wlr_level, "{s}", .{msg});
+}
+
+/// Spawns `argv` via double-fork + `setsid` so launched programs are detached
+/// from the compositor and never leave zombie processes.
+fn spawnDetached(gpa: std.mem.Allocator, argv: []const []const u8) void {
+    if (argv.len == 0) return;
+
+    const argv_z = gpa.allocSentinel(?[*:0]const u8, argv.len, null) catch return;
+    defer {
+        for (argv_z) |maybe_ptr| {
+            if (maybe_ptr) |ptr| gpa.free(std.mem.span(ptr));
+        }
+        gpa.free(argv_z);
+    }
+
+    for (argv, 0..) |arg, i| {
+        const z = gpa.dupeZ(u8, arg) catch {
+            for (0..i) |j| {
+                gpa.free(std.mem.span(argv_z[j].?));
+                argv_z[j] = null;
+            }
+            return;
+        };
+        argv_z[i] = z.ptr;
+    }
+
+    const pid1 = std.posix.fork() catch |err| {
+        log(c.WLR_ERROR, "sandwm: fork failed in spawn: {s}", .{@errorName(err)});
+        return;
+    };
+    if (pid1 == 0) {
+        _ = c.setsid();
+        const pid2 = std.posix.fork() catch c._exit(1);
+        if (pid2 == 0) {
+            _ = c.execvp(argv_z[0].?, @ptrCast(argv_z.ptr));
+            c._exit(127);
+        }
+        c._exit(0);
+    }
+    _ = std.posix.waitpid(pid1, 0);
 }
 
 pub fn log(importance: c_int, comptime fmt: []const u8, args: anytype) void {

@@ -1,0 +1,179 @@
+//! Runtime-agnostic script engine interface.
+//!
+//! The compositor core (`server.zig`, `input.zig`, `toplevel.zig`, `config.zig`)
+//! interacts with scripting solely through `ScriptEngine` and `HostApi`, with
+//! zero direct dependency on LuaJIT or any specific scripting runtime.
+
+const std = @import("std");
+const config_mod = @import("../config.zig");
+const Config = config_mod.Config;
+
+/// Opaque handle referencing a callback function stored inside a ScriptEngine.
+pub const CallbackRef = struct {
+    id: i32,
+};
+
+pub const HookEvent = enum {
+    window_open,
+    window_close,
+    window_focus,
+    config_reload,
+
+    pub fn fromString(name: []const u8) ?HookEvent {
+        if (std.mem.eql(u8, name, "window_open")) return .window_open;
+        if (std.mem.eql(u8, name, "window_close")) return .window_close;
+        if (std.mem.eql(u8, name, "window_focus")) return .window_focus;
+        if (std.mem.eql(u8, name, "config_reload")) return .config_reload;
+        return null;
+    }
+};
+
+pub const LogLevel = enum {
+    err,
+    warn,
+    info,
+    debug,
+};
+
+pub const ScriptError = error{
+    ScriptExecutionFailed,
+    InvalidReturnValue,
+    OutOfMemory,
+};
+
+pub const LoadResult = union(enum) {
+    ok,
+    err: []const u8,
+};
+
+/// Compositor operations exposed to the script engine.
+pub const HostApi = struct {
+    ctx: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        quit: *const fn (ctx: *anyopaque) void,
+        reload: *const fn (ctx: *anyopaque) void,
+        spawnShell: *const fn (ctx: *anyopaque, cmd: []const u8) void,
+        spawnArgv: *const fn (ctx: *anyopaque, argv: []const []const u8) void,
+        focusNext: *const fn (ctx: *anyopaque) void,
+        focusPrev: *const fn (ctx: *anyopaque) void,
+        closeFocused: *const fn (ctx: *anyopaque) void,
+        getWindowAppId: *const fn (ctx: *anyopaque, window_id: u64) []const u8,
+        getWindowTitle: *const fn (ctx: *anyopaque, window_id: u64) []const u8,
+        closeWindow: *const fn (ctx: *anyopaque, window_id: u64) void,
+        setWindowOpacity: *const fn (ctx: *anyopaque, window_id: u64, alpha: f32) void,
+        log: *const fn (ctx: *anyopaque, level: LogLevel, msg: []const u8) void,
+    };
+
+    pub fn quit(self: HostApi) void {
+        self.vtable.quit(self.ctx);
+    }
+
+    pub fn reload(self: HostApi) void {
+        self.vtable.reload(self.ctx);
+    }
+
+    pub fn spawnShell(self: HostApi, cmd: []const u8) void {
+        self.vtable.spawnShell(self.ctx, cmd);
+    }
+
+    pub fn spawnArgv(self: HostApi, argv: []const []const u8) void {
+        self.vtable.spawnArgv(self.ctx, argv);
+    }
+
+    pub fn focusNext(self: HostApi) void {
+        self.vtable.focusNext(self.ctx);
+    }
+
+    pub fn focusPrev(self: HostApi) void {
+        self.vtable.focusPrev(self.ctx);
+    }
+
+    pub fn closeFocused(self: HostApi) void {
+        self.vtable.closeFocused(self.ctx);
+    }
+
+    pub fn getWindowAppId(self: HostApi, window_id: u64) []const u8 {
+        return self.vtable.getWindowAppId(self.ctx, window_id);
+    }
+
+    pub fn getWindowTitle(self: HostApi, window_id: u64) []const u8 {
+        return self.vtable.getWindowTitle(self.ctx, window_id);
+    }
+
+    pub fn closeWindow(self: HostApi, window_id: u64) void {
+        self.vtable.closeWindow(self.ctx, window_id);
+    }
+
+    pub fn setWindowOpacity(self: HostApi, window_id: u64, alpha: f32) void {
+        self.vtable.setWindowOpacity(self.ctx, window_id, alpha);
+    }
+
+    pub fn log(self: HostApi, level: LogLevel, msg: []const u8) void {
+        self.vtable.log(self.ctx, level, msg);
+    }
+};
+
+/// Abstract interface implemented by scripting backends (e.g. `LuaJitEngine`).
+pub const ScriptEngine = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        deinit: *const fn (ptr: *anyopaque) void,
+        loadFile: *const fn (
+            ptr: *anyopaque,
+            path: []const u8,
+            config: *Config,
+            error_buf: []u8,
+        ) LoadResult,
+        loadString: *const fn (
+            ptr: *anyopaque,
+            source: []const u8,
+            chunk_name: []const u8,
+            config: *Config,
+            error_buf: []u8,
+        ) LoadResult,
+        callKeybind: *const fn (ptr: *anyopaque, ref: CallbackRef) ScriptError!void,
+        callHook: *const fn (ptr: *anyopaque, ref: CallbackRef, window_id: ?u64) ScriptError!void,
+        callEasing: *const fn (ptr: *anyopaque, ref: CallbackRef, t: f32) ScriptError!f32,
+    };
+
+    pub const Factory = *const fn (gpa: std.mem.Allocator, host: HostApi) anyerror!ScriptEngine;
+
+    pub fn deinit(self: ScriptEngine) void {
+        self.vtable.deinit(self.ptr);
+    }
+
+    pub fn loadFile(
+        self: ScriptEngine,
+        path: []const u8,
+        config: *Config,
+        error_buf: []u8,
+    ) LoadResult {
+        return self.vtable.loadFile(self.ptr, path, config, error_buf);
+    }
+
+    pub fn loadString(
+        self: ScriptEngine,
+        source: []const u8,
+        chunk_name: []const u8,
+        config: *Config,
+        error_buf: []u8,
+    ) LoadResult {
+        return self.vtable.loadString(self.ptr, source, chunk_name, config, error_buf);
+    }
+
+    pub fn callKeybind(self: ScriptEngine, ref: CallbackRef) ScriptError!void {
+        return self.vtable.callKeybind(self.ptr, ref);
+    }
+
+    pub fn callHook(self: ScriptEngine, ref: CallbackRef, window_id: ?u64) ScriptError!void {
+        return self.vtable.callHook(self.ptr, ref, window_id);
+    }
+
+    pub fn callEasing(self: ScriptEngine, ref: CallbackRef, t: f32) ScriptError!f32 {
+        return self.vtable.callEasing(self.ptr, ref, t);
+    }
+};

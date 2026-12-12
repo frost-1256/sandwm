@@ -1,8 +1,9 @@
-//! Input: keyboards, pointer/cursor aggregation, focus-follows-click and the
-//! compositor keybindings (Alt+Escape, Alt+Q, Alt+Tab).
+//! Input: keyboards, pointer/cursor aggregation, focus-follows-click and
+//! dynamic compositor keybindings from the active configuration.
 
 const std = @import("std");
 const c = @import("c.zig").c;
+const config_mod = @import("config.zig");
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
 const log = server_mod.log;
@@ -16,11 +17,6 @@ pub const Keyboard = struct {
     key: c.wl_listener = undefined,
     destroy: c.wl_listener = undefined,
 };
-
-const KEY_ESCAPE: c.xkb_keysym_t = @intCast(c.XKB_KEY_Escape);
-const KEY_Q: c.xkb_keysym_t = @intCast(c.XKB_KEY_q);
-const KEY_Q_UPPER: c.xkb_keysym_t = @intCast(c.XKB_KEY_Q);
-const KEY_TAB: c.xkb_keysym_t = @intCast(c.XKB_KEY_Tab);
 
 pub fn handleNewInput(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     const server: *Server = @fieldParentPtr("new_input", listener.?);
@@ -134,13 +130,17 @@ fn handleKeyboardKey(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) 
 
     var handled = false;
     const modifiers = c.wlr_keyboard_get_modifiers(keyboard.wlr_keyboard);
-    const alt_down = (modifiers & @as(u32, @intCast(c.WLR_MODIFIER_ALT))) != 0;
+    const active_mods = modifiers & config_mod.MODIFIER_MASK;
     const pressed = event.state == @as(c_uint, @intCast(c.WL_KEYBOARD_KEY_STATE_PRESSED));
-    if (alt_down and pressed and sym_count > 0) {
+    if (pressed and sym_count > 0) {
         const count: usize = @intCast(sym_count);
-        for (0..count) |i| {
-            if (handleKeybinding(server, syms[i])) handled = true;
-        }
+        handled = dispatchKeybinding(
+            server,
+            keyboard.wlr_keyboard,
+            keycode,
+            active_mods,
+            syms[0..count],
+        );
     }
 
     if (!handled) {
@@ -154,21 +154,68 @@ fn handleKeyboardKey(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) 
     }
 }
 
-fn handleKeybinding(server: *Server, sym: c.xkb_keysym_t) bool {
-    switch (sym) {
-        KEY_ESCAPE => {
-            c.wl_display_terminate(server.display);
+fn dispatchKeybinding(
+    server: *Server,
+    wlr_keyboard: *c.wlr_keyboard,
+    keycode: u32,
+    active_mods: u32,
+    syms: []const c.xkb_keysym_t,
+) bool {
+    const keybinds = server.runtime.config.keybinds.items;
+    if (keybinds.len == 0) return false;
+
+    for (keybinds) |kb| {
+        if (kb.mods != active_mods) continue;
+        if (symsMatch(syms, kb.keysym)) {
+            executeKeybindAction(server, kb.action);
             return true;
-        },
-        KEY_Q, KEY_Q_UPPER => {
-            server.closeFocused();
+        }
+    }
+
+    // If Shift is held, also check level-0 keysyms (e.g. `alt+shift+1` where
+    // xkb_state yields `exclam` rather than `1`).
+    if ((active_mods & @as(u32, @intCast(c.WLR_MODIFIER_SHIFT))) != 0 and
+        wlr_keyboard.keymap != null and
+        wlr_keyboard.xkb_state != null)
+    {
+        const layout = c.xkb_state_key_get_layout(wlr_keyboard.xkb_state, keycode);
+        var base_syms: [*c]const c.xkb_keysym_t = null;
+        const base_count = c.xkb_keymap_key_get_syms_by_level(
+            wlr_keyboard.keymap,
+            keycode,
+            layout,
+            0,
+            &base_syms,
+        );
+        if (base_count > 0) {
+            const base_slice = base_syms[0..@intCast(base_count)];
+            for (keybinds) |kb| {
+                if (kb.mods != active_mods) continue;
+                if (symsMatch(base_slice, kb.keysym)) {
+                    executeKeybindAction(server, kb.action);
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+fn symsMatch(syms: []const c.xkb_keysym_t, target: c.xkb_keysym_t) bool {
+    const target_lower = c.xkb_keysym_to_lower(target);
+    for (syms) |sym| {
+        if (sym == target or c.xkb_keysym_to_lower(sym) == target_lower) {
             return true;
-        },
-        KEY_TAB => {
-            server.cycleFocus();
-            return true;
-        },
-        else => return false,
+        }
+    }
+    return false;
+}
+
+fn executeKeybindAction(server: *Server, action: config_mod.KeybindAction) void {
+    switch (action) {
+        .builtin => |b| server.execBuiltinAction(b),
+        .script_callback => |ref| server.runtime.callKeybind(ref),
     }
 }
 

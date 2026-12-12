@@ -7,11 +7,14 @@ const Server = server_mod.Server;
 const log = server_mod.log;
 
 pub const Toplevel = struct {
+    id: u64,
     server: *Server,
     xdg_toplevel: *c.wlr_xdg_toplevel,
     xdg_surface: *c.wlr_xdg_surface,
     wlr_surface: *c.wlr_surface,
     scene_tree: *c.wlr_scene_tree,
+    opacity: f32 = 1.0,
+    mapped: bool = false,
 
     map: c.wl_listener = undefined,
     unmap: c.wl_listener = undefined,
@@ -49,11 +52,13 @@ pub fn handleNewToplevel(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(
         return;
     };
     toplevel.* = .{
+        .id = server.allocToplevelId(),
         .server = server,
         .xdg_toplevel = xdg_toplevel,
         .xdg_surface = xdg_surface,
         .wlr_surface = @ptrCast(xdg_surface.surface),
         .scene_tree = undefined,
+        .opacity = server.runtime.config.style.opacity_active,
     };
 
     const scene_tree = c.wlr_scene_xdg_surface_create(&server.scene.tree, xdg_surface);
@@ -63,6 +68,13 @@ pub fn handleNewToplevel(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(
         return;
     }
     toplevel.scene_tree = scene_tree;
+
+    server.toplevels.append(server.gpa, toplevel) catch {
+        log(c.WLR_ERROR, "sandwm: out of memory tracking toplevel", .{});
+        c.wlr_scene_node_destroy(&scene_tree.*.node);
+        server.gpa.destroy(toplevel);
+        return;
+    };
 
     // The scene-tree node is our reverse lookup key during hit testing.
     toplevel.scene_tree.node.data = toplevel;
@@ -187,12 +199,19 @@ fn handleMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         cString(toplevel.xdg_toplevel.app_id),
         cString(toplevel.xdg_toplevel.title),
     });
+    toplevel.mapped = true;
+    toplevel.opacity = toplevel.server.runtime.config.style.opacity_active;
+    toplevel.server.runtime.fireHook(.window_open, toplevel.id);
     toplevel.server.focusToplevel(toplevel);
 }
 
 fn handleUnmap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     _ = data;
     const toplevel: *Toplevel = @fieldParentPtr("unmap", listener.?);
+    if (toplevel.mapped) {
+        toplevel.mapped = false;
+        toplevel.server.runtime.fireHook(.window_close, toplevel.id);
+    }
     toplevel.server.forgetToplevel(toplevel);
 }
 
@@ -211,6 +230,11 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
     const toplevel: *Toplevel = @fieldParentPtr("destroy", listener.?);
     const server = toplevel.server;
 
+    if (toplevel.mapped) {
+        toplevel.mapped = false;
+        server.runtime.fireHook(.window_close, toplevel.id);
+    }
+
     c.wl_list_remove(&toplevel.map.link);
     c.wl_list_remove(&toplevel.unmap.link);
     c.wl_list_remove(&toplevel.commit.link);
@@ -221,6 +245,7 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
     c.wl_list_remove(&toplevel.request_fullscreen.link);
 
     server.forgetToplevel(toplevel);
+    server.removeToplevelRecord(toplevel);
     server.gpa.destroy(toplevel);
 }
 
