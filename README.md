@@ -89,6 +89,7 @@ project targets.
 ## Build and test
 
 ```sh
+nix build                       # builds result/bin/sandwm, sandctl, desktop entry & example config
 nix develop -c zig build        # builds zig-out/bin/sandwm and zig-out/bin/sandctl
 nix develop -c zig build test   # runs the unit test suite
 ```
@@ -99,12 +100,102 @@ The build generates protocol bindings at build time with `wayland-scanner`:
 - `wlr-layer-shell-unstable-v1` from `wlr-protocols` (added to the dev shell in
   `flake.nix`).
 
-Both binaries are installed into `zig-out/bin`:
+Both binaries are installed into `zig-out/bin` (or `result/bin` with `nix build`):
 
 ```
 zig-out/bin/sandwm    compositor
 zig-out/bin/sandctl   IPC client
 ```
+
+## NixOS and Home Manager
+
+`flake.nix` exports:
+
+- `packages.<system>.default` (and `packages.<system>.sandwm`, `apps.<system>.default`)
+- `nixosModules.default` (and `nixosModules.sandwm`)
+- `homeManagerModules.default` (and `homeManagerModules.sandwm`)
+
+### Flake inputs
+
+Add `sandwm` to your system/Home Manager `flake.nix`:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    home-manager.url = "github:nix-community/home-manager";
+    sandwm.url = "github:your-user/sandwm"; # or path:/path/to/sandwm
+  };
+}
+```
+
+### NixOS (`nixosModules.default`)
+
+Import `inputs.sandwm.nixosModules.default` in your NixOS configuration:
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.sandwm.nixosModules.default ];
+
+  programs.sandwm = {
+    enable = true;
+    # xwayland.enable = true; # default: true (installs xwayland-satellite)
+  };
+}
+```
+
+Enabling `programs.sandwm.enable` installs `sandwm` and `sandctl`, registers the
+Wayland session in `services.displayManager.sessionPackages`, adds
+`xwayland-satellite` when `programs.sandwm.xwayland.enable` is `true`, and
+enables `xdg.portal` and `security.polkit` by default.
+
+### Home Manager (`homeManagerModules.default`)
+
+Import `inputs.sandwm.homeManagerModules.default` in your Home Manager
+configuration:
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.sandwm.homeManagerModules.default ];
+
+  wayland.windowManager.sandwm = {
+    enable = true;
+    # Set `package = null;` if sandwm is already installed via NixOS:
+    # package = null;
+  };
+}
+```
+
+#### Iterative workflow: `~/.config/sandwm/init.lua` to Nix
+
+Because sandwm hot-reloads `~/.config/sandwm/init.lua` automatically on save,
+you can iterate on your configuration live before committing it to Nix:
+
+1. **Iterate directly in `~/.config/sandwm/init.lua`**: leave both
+   `configFile` and `extraConfig` unset in Home Manager (their defaults). Copy
+   the shipped example config as a starting point and edit it freely:
+
+   ```sh
+   mkdir -p ~/.config/sandwm
+   cp /run/current-system/sw/share/sandwm/examples/init.lua ~/.config/sandwm/init.lua
+   # or from a local build: cp ./result/share/sandwm/examples/init.lua ~/.config/sandwm/init.lua
+   ```
+
+2. **Move it into your Nix dotfiles**: once you are happy with your config, copy
+   it into your flake repo and point `configFile` at it (remove the manual
+   `~/.config/sandwm/init.lua` first so Home Manager can manage the symlink):
+
+   ```nix
+   wayland.windowManager.sandwm = {
+     enable = true;
+     configFile = ./sandwm/init.lua;
+   };
+   ```
+
+   Alternatively, for small inline snippets, use `extraConfig = '' ... '';`
+   (mutually exclusive with `configFile`).
 
 ## Running
 
@@ -672,7 +763,9 @@ clipboard managers, browsers, and Qt6/GTK4 applications:
 ## Source layout
 
 ```
-flake.nix              Nix dev shell (Zig, wlroots, Wayland, LuaJIT, wlr-protocols, ...)
+flake.nix              Nix flake: sandwm package, devShell, NixOS & Home Manager modules
+nix/nixos-module.nix   NixOS module (`programs.sandwm`)
+nix/hm-module.nix      Home Manager module (`wayland.windowManager.sandwm`)
 build.zig              Zig build, protocol generation, sandwm + sandctl + tests
 src/c.zig              single @cImport boundary for all C APIs
 src/main.zig           CLI (-c, -s, -h), compositor lifetime
