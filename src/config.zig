@@ -83,6 +83,15 @@ pub const StyleConfig = struct {
     gaps_out: i32 = 12,
     border_width: i32 = 2,
     border_radius: f32 = 8.0,
+    background: BorderColor = .{
+        .gradient = .{
+            .colors = .{
+                .{ .r = @as(f32, 0x0f) / 255.0, .g = @as(f32, 0x17) / 255.0, .b = @as(f32, 0x2a) / 255.0, .a = 1.0 },
+                .{ .r = @as(f32, 0x1e) / 255.0, .g = @as(f32, 0x29) / 255.0, .b = @as(f32, 0x3b) / 255.0, .a = 1.0 },
+            },
+            .angle_deg = 135.0,
+        },
+    },
     border_active: BorderColor = .{
         .solid = .{
             .r = @as(f32, 0x89) / 255.0,
@@ -103,6 +112,25 @@ pub const StyleConfig = struct {
     opacity_inactive: f32 = 0.95,
     blur: BlurConfig = .{},
     shadow: ShadowConfig = .{},
+    custom_shader: ?[]const u8 = null,
+
+    pub fn deinit(self: *StyleConfig, gpa: std.mem.Allocator) void {
+        if (self.custom_shader) |src| {
+            gpa.free(src);
+            self.custom_shader = null;
+        }
+    }
+
+    pub fn setCustomShader(self: *StyleConfig, gpa: std.mem.Allocator, maybe_src: ?[]const u8) !void {
+        if (maybe_src) |src| {
+            const duped = try gpa.dupe(u8, src);
+            if (self.custom_shader) |old| gpa.free(old);
+            self.custom_shader = duped;
+        } else {
+            if (self.custom_shader) |old| gpa.free(old);
+            self.custom_shader = null;
+        }
+    }
 };
 
 pub const BuiltinEasing = enum {
@@ -110,6 +138,7 @@ pub const BuiltinEasing = enum {
     ease_out_cubic,
     ease_in_out_cubic,
     ease_out_quad,
+    ease_out_expo,
     spring,
 
     pub fn fromString(name: []const u8) ?BuiltinEasing {
@@ -117,6 +146,7 @@ pub const BuiltinEasing = enum {
         if (std.mem.eql(u8, name, "ease_out_cubic")) return .ease_out_cubic;
         if (std.mem.eql(u8, name, "ease_in_out_cubic")) return .ease_in_out_cubic;
         if (std.mem.eql(u8, name, "ease_out_quad")) return .ease_out_quad;
+        if (std.mem.eql(u8, name, "ease_out_expo")) return .ease_out_expo;
         if (std.mem.eql(u8, name, "spring")) return .spring;
         return null;
     }
@@ -142,6 +172,7 @@ pub const BuiltinEasing = enum {
                 const inv = 1.0 - t;
                 break :blk 1.0 - inv * inv;
             },
+            .ease_out_expo => 1.0 - @exp2(-10.0 * t),
             .spring => blk: {
                 // Critically-ish underdamped spring curve anchored cleanly at (0,0) and (1,1).
                 const decay = @exp(-6.5 * t);
@@ -163,11 +194,17 @@ pub const AnimationConfig = struct {
     easing: Easing = .{ .builtin = .ease_out_cubic },
 
     pub fn evalEasing(self: AnimationConfig, maybe_engine: ?ScriptEngine, t: f32) f32 {
+        const clamped_t = std.math.clamp(t, 0.0, 1.0);
         return switch (self.easing) {
-            .builtin => |b| b.eval(t),
+            .builtin => |b| b.eval(clamped_t),
             .custom => |ref| blk: {
-                const eng = maybe_engine orelse break :blk std.math.clamp(t, 0.0, 1.0);
-                break :blk eng.callEasing(ref, t) catch std.math.clamp(t, 0.0, 1.0);
+                const eng = maybe_engine orelse break :blk BuiltinEasing.ease_out_cubic.eval(clamped_t);
+                const val = eng.callEasing(ref, clamped_t) catch
+                    break :blk BuiltinEasing.ease_out_cubic.eval(clamped_t);
+                if (std.math.isNan(val) or std.math.isInf(val)) {
+                    break :blk BuiltinEasing.ease_out_cubic.eval(clamped_t);
+                }
+                break :blk val;
             },
         };
     }
@@ -323,6 +360,7 @@ pub const Config = struct {
     }
 
     pub fn deinit(self: *Config) void {
+        self.style.deinit(self.gpa);
         self.layout.deinit(self.gpa);
         self.keybinds.deinit(self.gpa);
         self.hooks.deinit(self.gpa);

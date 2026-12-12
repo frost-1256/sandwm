@@ -7,8 +7,10 @@
 
 const std = @import("std");
 const c = @import("c.zig").c;
+const animation = @import("animation.zig");
 const config_mod = @import("config.zig");
 const engine_mod = @import("script/engine.zig");
+const gles2_mod = @import("render/gles2.zig");
 const layout_mod = @import("layout/engine.zig");
 const luajit_mod = @import("script/luajit.zig");
 const runtime_mod = @import("script/runtime.zig");
@@ -90,6 +92,8 @@ pub const Server = struct {
 
     runtime: ConfigRuntime = undefined,
     watcher: ?*Watcher = null,
+    gles2: ?*gles2_mod.Gles2Renderer = null,
+    animator: animation.Engine = .{},
     sigint_source: ?*c.wl_event_source = null,
     sigterm_source: ?*c.wl_event_source = null,
     sigusr1_source: ?*c.wl_event_source = null,
@@ -205,6 +209,23 @@ pub const Server = struct {
         errdefer if (self.watcher) |w| {
             w.deinit();
             self.watcher = null;
+        };
+
+        if (c.wlr_renderer_is_gles2(self.renderer)) {
+            self.gles2 = gles2_mod.Gles2Renderer.init(
+                gpa,
+                self.renderer,
+                self.runtime.config.style.custom_shader,
+            ) catch |err| blk: {
+                log(c.WLR_ERROR, "sandwm: failed to initialize GLES2 custom renderer, falling back to scene: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+        } else {
+            log(c.WLR_INFO, "sandwm: non-GLES2 renderer detected, using wlr_scene fallback", .{});
+        }
+        errdefer if (self.gles2) |g| {
+            g.deinit();
+            self.gles2 = null;
         };
 
         // Workspaces own their layout selection; seed each one from the
@@ -358,6 +379,10 @@ pub const Server = struct {
         if (self.sigusr1_source) |s| _ = c.wl_event_source_remove(s);
 
         c.wlr_scene_node_destroy(&self.scene.tree.node);
+        if (self.gles2) |g| {
+            g.deinit();
+            self.gles2 = null;
+        }
         c.wlr_xcursor_manager_destroy(self.cursor_manager);
         c.wlr_cursor_destroy(self.cursor);
         c.wlr_allocator_destroy(self.wlr_allocator);
@@ -392,7 +417,8 @@ pub const Server = struct {
             return;
         }
 
-        if (self.focused) |prev| {
+        const prev_focused = self.focused;
+        if (prev_focused) |prev| {
             _ = c.wlr_xdg_toplevel_set_activated(prev.xdg_toplevel, false);
         }
 
@@ -413,15 +439,35 @@ pub const Server = struct {
         self.focused = t;
         self.workspaces.get(t.workspace).focus_id = t.id;
         self.runtime.fireHook(.window_focus, t.id);
+
+        const now_ns = animation.monotonicNowNs();
+        const anim_cfg = self.runtime.config.animations;
+        if (prev_focused) |prev| {
+            if (prev.anim.animateOpacity(prev.desiredOpacity(), anim_cfg, now_ns)) {
+                self.animator.markActive();
+            }
+        }
+        if (t.anim.animateOpacity(t.desiredOpacity(), anim_cfg, now_ns)) {
+            self.animator.markActive();
+        }
+        self.scheduleAllOutputFrames();
     }
 
     /// Drop keyboard focus without touching workspace bookkeeping.
     pub fn clearFocus(self: *Server) void {
-        if (self.focused) |t| {
+        const prev_focused = self.focused;
+        if (prev_focused) |t| {
             _ = c.wlr_xdg_toplevel_set_activated(t.xdg_toplevel, false);
         }
         self.focused = null;
         c.wlr_seat_keyboard_clear_focus(self.seat);
+        if (prev_focused) |prev| {
+            const now_ns = animation.monotonicNowNs();
+            if (prev.anim.animateOpacity(prev.desiredOpacity(), self.runtime.config.animations, now_ns)) {
+                self.animator.markActive();
+            }
+            self.scheduleAllOutputFrames();
+        }
     }
 
     /// Restore focus inside the active workspace after a window or workspace
@@ -621,10 +667,21 @@ pub const Server = struct {
             area.height,
         });
 
+        const now_ns = animation.monotonicNowNs();
+        const anim_cfg = self.runtime.config.animations;
         for (order.items, 0..) |t, i| {
             if (i >= written) break;
             const rect = rects[i];
             t.target_geo = rect;
+            if (t.anim.animateTo(
+                animation.RectF.fromRect(rect),
+                t.desiredOpacity(),
+                anim_cfg,
+                now_ns,
+            )) {
+                self.animator.markActive();
+            }
+            const cur = t.anim.current_geo.toRect();
             log(c.WLR_DEBUG, "sandwm: tile window={d} -> {d},{d} {d}x{d}", .{
                 t.id,
                 rect.x,
@@ -632,9 +689,33 @@ pub const Server = struct {
                 rect.width,
                 rect.height,
             });
-            c.wlr_scene_node_set_position(&t.scene_tree.node, rect.x, rect.y);
+            c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
             _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, rect.width, rect.height);
         }
+        self.scheduleAllOutputFrames();
+    }
+
+    pub fn scheduleAllOutputFrames(self: *Server) void {
+        if (self.shutting_down) return;
+        for (self.outputs.items) |out| {
+            c.wlr_output_schedule_frame(out.wlr_output);
+        }
+    }
+
+    pub fn tickAnimations(self: *Server, now_ns: u64) bool {
+        if (!self.animator.any_active) return false;
+        var still_active = false;
+        for (self.mapped.items) |t| {
+            if (t.anim.step(now_ns, &self.runtime)) {
+                still_active = true;
+            }
+            if (t.anim.initialized) {
+                const cur = t.anim.current_geo.toRect();
+                c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
+            }
+        }
+        self.animator.any_active = still_active;
+        return still_active;
     }
 
     /// Switch the active workspace, hiding/showing toplevels and restoring
@@ -652,6 +733,7 @@ pub const Server = struct {
         self.arrange();
         self.ensureFocus();
         if (self.focused) |t| c.wlr_scene_node_raise_to_top(&t.scene_tree.node);
+        self.scheduleAllOutputFrames();
     }
 
     /// Move the focused window to another workspace.
@@ -677,6 +759,7 @@ pub const Server = struct {
         self.clearFocus();
         self.arrange();
         self.ensureFocus();
+        self.scheduleAllOutputFrames();
     }
 
     pub fn setActiveLayout(self: *Server, name: []const u8) void {
@@ -801,7 +884,20 @@ pub const Server = struct {
             }
         }
 
+        if (self.gles2) |g| {
+            g.updateCustomShader(self.runtime.config.style.custom_shader);
+        }
+
+        const now_ns = animation.monotonicNowNs();
+        const anim_cfg = self.runtime.config.animations;
+        for (self.mapped.items) |t| {
+            if (t.anim.animateOpacity(t.desiredOpacity(), anim_cfg, now_ns)) {
+                self.animator.markActive();
+            }
+        }
+
         self.arrange();
+        self.scheduleAllOutputFrames();
     }
 
     /// Politely ask the focused client to close.
@@ -979,6 +1075,17 @@ fn hostSetWindowOpacity(ctx: *anyopaque, window_id: u64, alpha: f32) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     const t = self.findToplevelById(window_id) orelse return;
     t.opacity = std.math.clamp(alpha, 0.0, 1.0);
+    t.has_custom_opacity = true;
+    if (t.mapped and t.anim.initialized) {
+        if (t.anim.animateOpacity(
+            t.desiredOpacity(),
+            self.runtime.config.animations,
+            animation.monotonicNowNs(),
+        )) {
+            self.animator.markActive();
+        }
+        self.scheduleAllOutputFrames();
+    }
 }
 
 fn hostSetLayout(ctx: *anyopaque, name: []const u8) void {

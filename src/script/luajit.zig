@@ -833,6 +833,8 @@ fn applyStyleField(L: *lua.lua_State, cfg: *Config, key: []const u8, val_idx: c_
         cfg.style.border_width = readNonNegInt(L, val_idx, "style.border_width");
     } else if (std.mem.eql(u8, key, "border_radius")) {
         cfg.style.border_radius = readNonNegFloat(L, val_idx, "style.border_radius");
+    } else if (std.mem.eql(u8, key, "background")) {
+        cfg.style.background = readBorderColor(L, val_idx, "style.background");
     } else if (std.mem.eql(u8, key, "border_active")) {
         cfg.style.border_active = readBorderColor(L, val_idx, "style.border_active");
     } else if (std.mem.eql(u8, key, "border_inactive")) {
@@ -845,6 +847,20 @@ fn applyStyleField(L: *lua.lua_State, cfg: *Config, key: []const u8, val_idx: c_
         applyBlurTable(L, cfg, val_idx);
     } else if (std.mem.eql(u8, key, "shadow")) {
         applyShadowTable(L, cfg, val_idx);
+    } else if (std.mem.eql(u8, key, "custom_shader")) {
+        const val_type = lua.lua_type(L, val_idx);
+        if (val_type == lua.LUA_TNIL) {
+            cfg.style.setCustomShader(cfg.gpa, null) catch {
+                _ = raiseLuaError(L, "out of memory clearing style.custom_shader", .{});
+            };
+        } else if (val_type == lua.LUA_TSTRING) {
+            const src = luaToSlice(L, val_idx).?;
+            cfg.style.setCustomShader(cfg.gpa, src) catch {
+                _ = raiseLuaError(L, "out of memory setting style.custom_shader", .{});
+            };
+        } else {
+            _ = raiseLuaError(L, "style.custom_shader must be a string or nil", .{});
+        }
     }
 }
 

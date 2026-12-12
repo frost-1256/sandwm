@@ -319,6 +319,12 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
                 const x: i32 = @intFromFloat(server.cursor.x - server.grab_x);
                 const y: i32 = @intFromFloat(server.cursor.y - server.grab_y);
                 c.wlr_scene_node_set_position(&t.scene_tree.node, x, y);
+                const geo = t.xdg_surface.geometry;
+                const w: f32 = if (geo.width > 0) @floatFromInt(geo.width) else t.anim.current_geo.width;
+                const h: f32 = if (geo.height > 0) @floatFromInt(geo.height) else t.anim.current_geo.height;
+                t.target_geo = .{ .x = x, .y = y, .width = @intFromFloat(w), .height = @intFromFloat(h) };
+                t.anim.snap(.{ .x = @floatFromInt(x), .y = @floatFromInt(y), .width = w, .height = h }, t.desiredOpacity());
+                server.scheduleAllOutputFrames();
             }
             return;
         },
@@ -364,14 +370,26 @@ fn resizeToplevel(server: *Server, t: *toplevel.Toplevel) void {
         if (new_right <= new_left) new_right = new_left + 1;
     }
 
+    const rx = new_left - geo.x;
+    const ry = new_top - geo.y;
+    const rw = new_right - new_left;
+    const rh = new_bottom - new_top;
     c.wlr_scene_node_set_position(
         &t.scene_tree.node,
-        new_left - geo.x,
-        new_top - geo.y,
+        rx,
+        ry,
     );
     _ = c.wlr_xdg_toplevel_set_size(
         t.xdg_toplevel,
-        new_right - new_left,
-        new_bottom - new_top,
+        rw,
+        rh,
     );
+    t.target_geo = .{ .x = rx, .y = ry, .width = rw, .height = rh };
+    t.anim.snap(.{
+        .x = @floatFromInt(rx),
+        .y = @floatFromInt(ry),
+        .width = @floatFromInt(@max(rw, 0)),
+        .height = @floatFromInt(@max(rh, 0)),
+    }, t.desiredOpacity());
+    server.scheduleAllOutputFrames();
 }

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const c = @import("c.zig").c;
+const animation = @import("animation.zig");
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
 const log = server_mod.log;
@@ -107,8 +108,48 @@ pub fn handleNewOutput(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c
 fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     _ = data;
     const output: *Output = @fieldParentPtr("frame", listener.?);
-    if (output.server.shutting_down) return;
+    const server = output.server;
+    if (server.shutting_down) return;
 
+    const now_ns = animation.monotonicNowNs();
+    _ = server.tickAnimations(now_ns);
+
+    if (server.gles2) |gles2| {
+        var state: c.wlr_output_state = undefined;
+        c.wlr_output_state_init(&state);
+        defer c.wlr_output_state_finish(&state);
+
+        const pass = c.wlr_output_begin_render_pass(output.wlr_output, &state, null);
+        if (pass != null) {
+            gles2.renderOutput(
+                output.wlr_output,
+                server.output_layout,
+                server.scene,
+                server.workspaces.active,
+                server.focused,
+                server.runtime.config.style,
+                &state,
+                now_ns,
+            );
+            c.wlr_output_add_software_cursors_to_render_pass(output.wlr_output, pass, null);
+            if (c.wlr_render_pass_submit(pass)) {
+                _ = c.wlr_output_commit_state(output.wlr_output, &state);
+            } else {
+                log(c.WLR_ERROR, "sandwm: failed to submit GLES2 render pass", .{});
+            }
+        } else {
+            commitSceneFallback(output);
+        }
+    } else {
+        commitSceneFallback(output);
+    }
+
+    if (server.animator.any_active) {
+        c.wlr_output_schedule_frame(output.wlr_output);
+    }
+}
+
+fn commitSceneFallback(output: *Output) void {
     _ = c.wlr_scene_output_commit(output.scene_output, null);
 
     var now: c.timespec = undefined;
@@ -154,6 +195,10 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
             _ = server.outputs.orderedRemove(i);
             break;
         }
+    }
+
+    if (server.gles2) |gles2| {
+        gles2.removeOutput(output.wlr_output);
     }
 
     server.gpa.destroy(output);

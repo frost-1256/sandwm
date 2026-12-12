@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const c = @import("c.zig").c;
+const animation = @import("animation.zig");
 const layout_types = @import("layout/types.zig");
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
@@ -15,14 +16,16 @@ pub const Toplevel = struct {
     wlr_surface: *c.wlr_surface,
     scene_tree: *c.wlr_scene_tree,
     opacity: f32 = 1.0,
+    has_custom_opacity: bool = false,
     mapped: bool = false,
     /// Workspace this window belongs to (1..9).
     workspace: u32 = 1,
     /// Floating windows are excluded from tiling.
     floating: bool = false,
-    /// Target rectangle produced by the layout engine. Phase 4 animates
-    /// towards this rect instead of jumping.
+    /// Target rectangle produced by the layout engine.
     target_geo: layout_types.Rect = .{},
+    /// Per-window geometry & opacity animation state.
+    anim: animation.WindowAnim = .{},
     mapped_once: bool = false,
 
     map: c.wl_listener = undefined,
@@ -33,6 +36,18 @@ pub const Toplevel = struct {
     request_resize: c.wl_listener = undefined,
     request_maximize: c.wl_listener = undefined,
     request_fullscreen: c.wl_listener = undefined,
+
+    pub fn desiredOpacity(self: *const Toplevel) f32 {
+        const style = self.server.runtime.config.style;
+        const is_focused = self.server.focused == self;
+        if (self.has_custom_opacity) {
+            return if (is_focused)
+                self.opacity
+            else
+                std.math.clamp(self.opacity * style.opacity_inactive, 0.0, 1.0);
+        }
+        return if (is_focused) style.opacity_active else style.opacity_inactive;
+    }
 };
 
 pub const Popup = struct {
@@ -67,7 +82,8 @@ pub fn handleNewToplevel(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(
         .xdg_surface = xdg_surface,
         .wlr_surface = @ptrCast(xdg_surface.surface),
         .scene_tree = undefined,
-        .opacity = server.runtime.config.style.opacity_active,
+        .opacity = 1.0,
+        .has_custom_opacity = false,
     };
 
     const scene_tree = c.wlr_scene_xdg_surface_create(&server.scene.tree, xdg_surface);
@@ -209,7 +225,8 @@ fn handleMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         cString(toplevel.xdg_toplevel.title),
     });
     toplevel.mapped = true;
-    toplevel.opacity = toplevel.server.runtime.config.style.opacity_active;
+    toplevel.opacity = 1.0;
+    toplevel.has_custom_opacity = false;
 
     const server = toplevel.server;
     if (!toplevel.mapped_once) {
@@ -251,9 +268,12 @@ fn handleUnmap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         toplevel.mapped = false;
         toplevel.server.runtime.fireHook(.window_close, toplevel.id);
     }
+    toplevel.anim.initialized = false;
+    toplevel.anim.active = false;
     toplevel.server.forgetToplevel(toplevel);
     toplevel.server.arrange();
     toplevel.server.ensureFocus();
+    toplevel.server.scheduleAllOutputFrames();
 }
 
 fn handleCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -292,6 +312,7 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
 
     server.arrange();
     server.ensureFocus();
+    server.scheduleAllOutputFrames();
 }
 
 fn handleRequestMove(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {

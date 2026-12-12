@@ -10,6 +10,7 @@ sand.style = {
     gaps_out = 12,
     border_width = 2,
     border_radius = 10,
+    background = { "#0f172a", "#1e293b", angle = 135 },
     border_active = { "#89b4fa", "#cba6f7", angle = 45 },
     border_inactive = "#45475a",
     opacity_active = 1.0,
@@ -26,6 +27,20 @@ sand.style = {
         offset_y = 6.0,
         color = "#00000070",
     },
+    -- Optional custom GLSL ES 1.00 fragment shader for windows.
+    -- Available uniforms: u_tex (sampler2D), u_size (vec2), u_radius (float),
+    -- u_opacity (float), u_has_alpha (float), u_time (float), u_focused (float).
+    -- Varying inputs: v_uv (vec2), v_tex_uv (vec2), v_local_px (vec2).
+    -- custom_shader = [[
+    --     precision mediump float;
+    --     uniform sampler2D u_tex;
+    --     uniform float u_opacity;
+    --     varying vec2 v_tex_uv;
+    --     void main() {
+    --         vec4 c = texture2D(u_tex, v_tex_uv);
+    --         gl_FragColor = c * u_opacity;
+    --     }
+    -- ]],
 }
 
 -- Animations with a custom Lua easing curve (ease-out cubic)

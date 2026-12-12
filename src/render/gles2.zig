@@ -1,0 +1,1154 @@
+//! Custom GLES2 rendering pipeline cooperating with wlroots 0.20.2.
+//!
+//! Renders per-frame output backgrounds, SDF rounded drop shadows, Dual Kawase
+//! backdrop blur (with per-output FBO caching), SDF rounded window/subsurface
+//! textures (`GL_TEXTURE_2D` & `GL_TEXTURE_EXTERNAL_OES`), SDF gradient
+//! borders, and user-provided Lua custom GLSL fragment shaders with automatic
+//! fallback on compile/link errors.
+
+const std = @import("std");
+const c = @import("../c.zig").c;
+const animation = @import("../animation.zig");
+const config_mod = @import("../config.zig");
+const shaders = @import("shaders.zig");
+const toplevel_mod = @import("../toplevel.zig");
+
+const BorderColor = config_mod.BorderColor;
+const Color = config_mod.Color;
+const RectF = animation.RectF;
+const StyleConfig = config_mod.StyleConfig;
+const Toplevel = toplevel_mod.Toplevel;
+
+pub const max_blur_passes: u32 = 6;
+
+const Program = struct {
+    id: c.GLuint = 0,
+    u_proj: c.GLint = -1,
+    u_rect: c.GLint = -1,
+    u_tex_rect: c.GLint = -1,
+    u_tex: c.GLint = -1,
+    u_color0: c.GLint = -1,
+    u_color1: c.GLint = -1,
+    u_dir: c.GLint = -1,
+    u_box_size: c.GLint = -1,
+    u_radius: c.GLint = -1,
+    u_range: c.GLint = -1,
+    u_color: c.GLint = -1,
+    u_opacity: c.GLint = -1,
+    u_offset: c.GLint = -1,
+    u_clip_interior: c.GLint = -1,
+    u_halfpixel: c.GLint = -1,
+    u_fb_size: c.GLint = -1,
+    u_size: c.GLint = -1,
+    u_has_alpha: c.GLint = -1,
+    u_clip_enabled: c.GLint = -1,
+    u_clip_offset: c.GLint = -1,
+    u_clip_size: c.GLint = -1,
+    u_clip_radius: c.GLint = -1,
+    u_inner_size: c.GLint = -1,
+    u_outer_size: c.GLint = -1,
+    u_quad_size: c.GLint = -1,
+    u_radius_inner: c.GLint = -1,
+    u_radius_outer: c.GLint = -1,
+    u_time: c.GLint = -1,
+    u_focused: c.GLint = -1,
+
+    fn deinit(self: *Program) void {
+        if (self.id != 0) {
+            c.glDeleteProgram(self.id);
+            self.id = 0;
+        }
+    }
+
+    fn initFrom(id: c.GLuint) Program {
+        return .{
+            .id = id,
+            .u_proj = c.glGetUniformLocation(id, "u_proj"),
+            .u_rect = c.glGetUniformLocation(id, "u_rect"),
+            .u_tex_rect = c.glGetUniformLocation(id, "u_tex_rect"),
+            .u_tex = c.glGetUniformLocation(id, "u_tex"),
+            .u_color0 = c.glGetUniformLocation(id, "u_color0"),
+            .u_color1 = c.glGetUniformLocation(id, "u_color1"),
+            .u_dir = c.glGetUniformLocation(id, "u_dir"),
+            .u_box_size = c.glGetUniformLocation(id, "u_box_size"),
+            .u_radius = c.glGetUniformLocation(id, "u_radius"),
+            .u_range = c.glGetUniformLocation(id, "u_range"),
+            .u_color = c.glGetUniformLocation(id, "u_color"),
+            .u_opacity = c.glGetUniformLocation(id, "u_opacity"),
+            .u_offset = c.glGetUniformLocation(id, "u_offset"),
+            .u_clip_interior = c.glGetUniformLocation(id, "u_clip_interior"),
+            .u_halfpixel = c.glGetUniformLocation(id, "u_halfpixel"),
+            .u_fb_size = c.glGetUniformLocation(id, "u_fb_size"),
+            .u_size = c.glGetUniformLocation(id, "u_size"),
+            .u_has_alpha = c.glGetUniformLocation(id, "u_has_alpha"),
+            .u_clip_enabled = c.glGetUniformLocation(id, "u_clip_enabled"),
+            .u_clip_offset = c.glGetUniformLocation(id, "u_clip_offset"),
+            .u_clip_size = c.glGetUniformLocation(id, "u_clip_size"),
+            .u_clip_radius = c.glGetUniformLocation(id, "u_clip_radius"),
+            .u_inner_size = c.glGetUniformLocation(id, "u_inner_size"),
+            .u_outer_size = c.glGetUniformLocation(id, "u_outer_size"),
+            .u_quad_size = c.glGetUniformLocation(id, "u_quad_size"),
+            .u_radius_inner = c.glGetUniformLocation(id, "u_radius_inner"),
+            .u_radius_outer = c.glGetUniformLocation(id, "u_radius_outer"),
+            .u_time = c.glGetUniformLocation(id, "u_time"),
+            .u_focused = c.glGetUniformLocation(id, "u_focused"),
+        };
+    }
+};
+
+const OutputBlurBuffers = struct {
+    wlr_output: *c.wlr_output,
+    fb_width: i32 = 0,
+    fb_height: i32 = 0,
+    passes: u32 = 0,
+    scene_fbo: c.GLuint = 0,
+    scene_tex: c.GLuint = 0,
+    mip_fbos: [max_blur_passes]c.GLuint = .{0} ** max_blur_passes,
+    mip_texs: [max_blur_passes]c.GLuint = .{0} ** max_blur_passes,
+    mip_widths: [max_blur_passes]i32 = .{0} ** max_blur_passes,
+    mip_heights: [max_blur_passes]i32 = .{0} ** max_blur_passes,
+
+    fn destroyGl(self: *OutputBlurBuffers) void {
+        if (self.scene_fbo != 0) {
+            c.glDeleteFramebuffers(1, &self.scene_fbo);
+            self.scene_fbo = 0;
+        }
+        if (self.scene_tex != 0) {
+            c.glDeleteTextures(1, &self.scene_tex);
+            self.scene_tex = 0;
+        }
+        for (&self.mip_fbos) |*fbo| {
+            if (fbo.* != 0) {
+                c.glDeleteFramebuffers(1, fbo);
+                fbo.* = 0;
+            }
+        }
+        for (&self.mip_texs) |*tex| {
+            if (tex.* != 0) {
+                c.glDeleteTextures(1, tex);
+                tex.* = 0;
+            }
+        }
+        self.fb_width = 0;
+        self.fb_height = 0;
+        self.passes = 0;
+    }
+
+    fn ensure(self: *OutputBlurBuffers, fb_width: i32, fb_height: i32, passes: u32) bool {
+        if (fb_width <= 0 or fb_height <= 0 or passes == 0) return false;
+        const clamped_passes = @min(passes, max_blur_passes);
+        if (self.scene_fbo != 0 and
+            self.fb_width == fb_width and
+            self.fb_height == fb_height and
+            self.passes == clamped_passes)
+        {
+            return true;
+        }
+
+        self.destroyGl();
+
+        if (!createColorTarget(fb_width, fb_height, &self.scene_fbo, &self.scene_tex)) {
+            self.destroyGl();
+            return false;
+        }
+
+        var w = @max(@divTrunc(fb_width, 2), 1);
+        var h = @max(@divTrunc(fb_height, 2), 1);
+        var i: usize = 0;
+        while (i < clamped_passes) : (i += 1) {
+            if (!createColorTarget(w, h, &self.mip_fbos[i], &self.mip_texs[i])) {
+                self.destroyGl();
+                return false;
+            }
+            self.mip_widths[i] = w;
+            self.mip_heights[i] = h;
+            w = @max(@divTrunc(w, 2), 1);
+            h = @max(@divTrunc(h, 2), 1);
+        }
+
+        self.fb_width = fb_width;
+        self.fb_height = fb_height;
+        self.passes = clamped_passes;
+        return true;
+    }
+};
+
+const EglGuard = struct {
+    display: c.EGLDisplay,
+    prev_display: c.EGLDisplay,
+    prev_draw: c.EGLSurface,
+    prev_read: c.EGLSurface,
+    prev_context: c.EGLContext,
+    active: bool,
+
+    fn enter(wlr_renderer: *c.wlr_renderer) ?EglGuard {
+        const wlr_egl = c.wlr_gles2_renderer_get_egl(wlr_renderer) orelse return null;
+        const dpy = c.wlr_egl_get_display(wlr_egl);
+        const ctx = c.wlr_egl_get_context(wlr_egl);
+        if (dpy == null or ctx == null) return null;
+
+        const prev_dpy = c.eglGetCurrentDisplay();
+        const prev_draw = c.eglGetCurrentSurface(c.EGL_DRAW);
+        const prev_read = c.eglGetCurrentSurface(c.EGL_READ);
+        const prev_ctx = c.eglGetCurrentContext();
+
+        if (prev_dpy == dpy and prev_ctx == ctx) {
+            return .{
+                .display = dpy,
+                .prev_display = prev_dpy,
+                .prev_draw = prev_draw,
+                .prev_read = prev_read,
+                .prev_context = prev_ctx,
+                .active = false,
+            };
+        }
+
+        if (c.eglMakeCurrent(dpy, null, null, ctx) != c.EGL_TRUE) {
+            return null;
+        }
+        return .{
+            .display = dpy,
+            .prev_display = prev_dpy,
+            .prev_draw = prev_draw,
+            .prev_read = prev_read,
+            .prev_context = prev_ctx,
+            .active = true,
+        };
+    }
+
+    fn leave(self: EglGuard) void {
+        if (!self.active) return;
+        if (self.prev_display != null) {
+            _ = c.eglMakeCurrent(self.prev_display, self.prev_draw, self.prev_read, self.prev_context);
+        } else {
+            _ = c.eglMakeCurrent(self.display, null, null, null);
+        }
+    }
+};
+
+pub const Gles2Renderer = struct {
+    gpa: std.mem.Allocator,
+    wlr_renderer: *c.wlr_renderer,
+    has_oes_ext: bool = false,
+    initialized_gl: bool = false,
+    quad_vbo: c.GLuint = 0,
+
+    background_prog: Program = .{},
+    shadow_prog: Program = .{},
+    blur_down_prog: Program = .{},
+    blur_up_prog: Program = .{},
+    rounded_blur_prog: Program = .{},
+    rounded_tex_prog: Program = .{},
+    rounded_tex_oes_prog: Program = .{},
+    border_prog: Program = .{},
+    blit_prog: Program = .{},
+
+    custom_prog: Program = .{},
+    custom_oes_prog: Program = .{},
+    custom_shader_source: ?[]u8 = null,
+
+    output_buffers: std.ArrayListUnmanaged(OutputBlurBuffers) = .{},
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        wlr_renderer: *c.wlr_renderer,
+        initial_custom_shader: ?[]const u8,
+    ) !*Gles2Renderer {
+        const self = try gpa.create(Gles2Renderer);
+        errdefer gpa.destroy(self);
+
+        self.* = .{
+            .gpa = gpa,
+            .wlr_renderer = wlr_renderer,
+            .has_oes_ext = c.wlr_gles2_renderer_check_ext(wlr_renderer, "GL_OES_EGL_image_external"),
+        };
+
+        if (EglGuard.enter(wlr_renderer)) |guard| {
+            defer guard.leave();
+            self.initGlResources();
+            self.applyCustomShaderSource(initial_custom_shader);
+        } else if (initial_custom_shader) |src| {
+            self.custom_shader_source = try gpa.dupe(u8, src);
+        }
+
+        return self;
+    }
+
+    pub fn deinit(self: *Gles2Renderer) void {
+        if (EglGuard.enter(self.wlr_renderer)) |guard| {
+            defer guard.leave();
+            self.destroyGlResources();
+        }
+        if (self.custom_shader_source) |src| {
+            self.gpa.free(src);
+        }
+        self.output_buffers.deinit(self.gpa);
+        self.gpa.destroy(self);
+    }
+
+    pub fn removeOutput(self: *Gles2Renderer, wlr_output: *c.wlr_output) void {
+        for (self.output_buffers.items, 0..) |*buf, i| {
+            if (buf.wlr_output == wlr_output) {
+                if (EglGuard.enter(self.wlr_renderer)) |guard| {
+                    defer guard.leave();
+                    buf.destroyGl();
+                }
+                _ = self.output_buffers.orderedRemove(i);
+                return;
+            }
+        }
+    }
+
+    /// Updates the user custom fragment shader when `custom_shader` changes
+    /// during config hot reload. On compile/link error, logs an error and
+    /// safely clears `custom_prog` so the standard rounded texture shader runs.
+    pub fn updateCustomShader(self: *Gles2Renderer, maybe_src: ?[]const u8) void {
+        const same = if (self.custom_shader_source) |cur|
+            if (maybe_src) |next| std.mem.eql(u8, cur, next) else false
+        else
+            maybe_src == null;
+        if (same) return;
+
+        if (EglGuard.enter(self.wlr_renderer)) |guard| {
+            defer guard.leave();
+            self.applyCustomShaderSource(maybe_src);
+        } else {
+            self.setStoredCustomSource(maybe_src);
+        }
+    }
+
+    fn setStoredCustomSource(self: *Gles2Renderer, maybe_src: ?[]const u8) void {
+        if (self.custom_shader_source) |old| {
+            self.gpa.free(old);
+            self.custom_shader_source = null;
+        }
+        if (maybe_src) |src| {
+            self.custom_shader_source = self.gpa.dupe(u8, src) catch null;
+        }
+    }
+
+    fn applyCustomShaderSource(self: *Gles2Renderer, maybe_src: ?[]const u8) void {
+        self.setStoredCustomSource(maybe_src);
+        self.custom_prog.deinit();
+        self.custom_oes_prog.deinit();
+
+        const src = maybe_src orelse return;
+        const src_z = self.gpa.dupeZ(u8, src) catch return;
+        defer self.gpa.free(src_z);
+
+        if (linkProgram(self.gpa, shaders.quad_vert, src_z, "custom_shader")) |prog| {
+            self.custom_prog = prog;
+            wlrLog(c.WLR_INFO, "sandwm: compiled custom GLES2 fragment shader", .{});
+        } else |_| {
+            wlrLog(c.WLR_ERROR, "sandwm: custom_shader compile/link failed; falling back to standard shader", .{});
+            return;
+        }
+
+        if (self.has_oes_ext) {
+            if (shaders.buildCustomOesSource(self.gpa, src)) |oes_src| {
+                defer self.gpa.free(oes_src);
+                if (linkProgram(self.gpa, shaders.quad_vert, oes_src, "custom_shader_oes")) |oes_prog| {
+                    self.custom_oes_prog = oes_prog;
+                } else |_| {}
+            } else |_| {}
+        }
+    }
+
+    fn initGlResources(self: *Gles2Renderer) void {
+        if (self.initialized_gl) return;
+
+        const quad_vertices = [_]f32{
+            0.0, 0.0,
+            1.0, 0.0,
+            0.0, 1.0,
+            1.0, 1.0,
+        };
+        c.glGenBuffers(1, &self.quad_vbo);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, self.quad_vbo);
+        c.glBufferData(
+            c.GL_ARRAY_BUFFER,
+            @sizeOf(@TypeOf(quad_vertices)),
+            &quad_vertices,
+            c.GL_STATIC_DRAW,
+        );
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
+
+        self.background_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.background_frag, "background") catch .{};
+        self.shadow_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.shadow_frag, "shadow") catch .{};
+        self.blur_down_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.blur_down_frag, "blur_down") catch .{};
+        self.blur_up_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.blur_up_frag, "blur_up") catch .{};
+        self.rounded_blur_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.rounded_blur_frag, "rounded_blur") catch .{};
+        self.rounded_tex_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.rounded_tex_frag, "rounded_tex") catch .{};
+        if (self.has_oes_ext) {
+            self.rounded_tex_oes_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.rounded_tex_oes_frag, "rounded_tex_oes") catch .{};
+        }
+        self.border_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.border_frag, "border") catch .{};
+        self.blit_prog = linkProgram(self.gpa, shaders.quad_vert, shaders.blit_frag, "blit") catch .{};
+
+        self.initialized_gl = true;
+        wlrLog(c.WLR_INFO, "sandwm: GLES2 custom shaders initialized (OES_EGL_image_external={})", .{
+            self.has_oes_ext,
+        });
+    }
+
+    fn destroyGlResources(self: *Gles2Renderer) void {
+        for (self.output_buffers.items) |*buf| {
+            buf.destroyGl();
+        }
+        self.background_prog.deinit();
+        self.shadow_prog.deinit();
+        self.blur_down_prog.deinit();
+        self.blur_up_prog.deinit();
+        self.rounded_blur_prog.deinit();
+        self.rounded_tex_prog.deinit();
+        self.rounded_tex_oes_prog.deinit();
+        self.border_prog.deinit();
+        self.blit_prog.deinit();
+        self.custom_prog.deinit();
+        self.custom_oes_prog.deinit();
+        if (self.quad_vbo != 0) {
+            c.glDeleteBuffers(1, &self.quad_vbo);
+            self.quad_vbo = 0;
+        }
+        self.initialized_gl = false;
+    }
+
+    fn getOrCreateOutputBuffers(self: *Gles2Renderer, wlr_output: *c.wlr_output) ?*OutputBlurBuffers {
+        for (self.output_buffers.items) |*buf| {
+            if (buf.wlr_output == wlr_output) return buf;
+        }
+        self.output_buffers.append(self.gpa, .{ .wlr_output = wlr_output }) catch return null;
+        return &self.output_buffers.items[self.output_buffers.items.len - 1];
+    }
+
+    /// Renders the complete compositor frame for `wlr_output` into `state.buffer`.
+    /// Must be called while `wlr_output_begin_render_pass` is active (EGL current).
+    pub fn renderOutput(
+        self: *Gles2Renderer,
+        wlr_output: *c.wlr_output,
+        output_layout: *c.wlr_output_layout,
+        scene: *c.wlr_scene,
+        active_workspace: u32,
+        focused_toplevel: ?*Toplevel,
+        style: StyleConfig,
+        state: *c.wlr_output_state,
+        now_ns: u64,
+    ) void {
+        if (!self.initialized_gl) {
+            self.initGlResources();
+            if (self.custom_shader_source) |src| {
+                const copy = self.gpa.dupe(u8, src) catch null;
+                defer if (copy) |s| self.gpa.free(s);
+                self.applyCustomShaderSource(copy);
+            }
+        }
+        if (self.quad_vbo == 0 or self.background_prog.id == 0) return;
+
+        const buffer: *c.wlr_buffer = @ptrCast(state.buffer orelse return);
+        const output_fbo = c.wlr_gles2_renderer_get_buffer_fbo(self.wlr_renderer, buffer);
+        const fb_w = buffer.width;
+        const fb_h = buffer.height;
+        if (fb_w <= 0 or fb_h <= 0) return;
+
+        var out_box: c.wlr_box = undefined;
+        c.wlr_output_layout_get_box(output_layout, wlr_output, &out_box);
+        var eff_w_i: c_int = 0;
+        var eff_h_i: c_int = 0;
+        c.wlr_output_effective_resolution(wlr_output, &eff_w_i, &eff_h_i);
+        if (eff_w_i <= 0 or eff_h_i <= 0) return;
+        const eff_w: f32 = @floatFromInt(eff_w_i);
+        const eff_h: f32 = @floatFromInt(eff_h_i);
+
+        const proj = buildOutputProjection(eff_w, eff_h, wlr_output.transform);
+        const now_ts = nsToTimespec(now_ns);
+        const time_sec: f32 = @floatCast(@as(f64, @floatFromInt(now_ns)) / 1_000_000_000.0);
+
+        // Gather visible toplevels in bottom-to-top scene order.
+        var visible = std.ArrayListUnmanaged(*Toplevel){};
+        defer visible.deinit(self.gpa);
+
+        var any_translucent = false;
+        const head = &scene.tree.children;
+        var link = head.next;
+        while (link != null and link != head) : (link = link.*.next) {
+            const link_ptr: *c.wl_list = @ptrCast(link.?);
+            const node: *c.wlr_scene_node = @fieldParentPtr("link", link_ptr);
+            if (node.data) |ptr| {
+                const t: *Toplevel = @ptrCast(@alignCast(ptr));
+                if (!t.mapped or t.workspace != active_workspace) continue;
+                visible.append(self.gpa, t) catch break;
+                if (t.anim.current_opacity < 0.999) any_translucent = true;
+            }
+        }
+
+        const blur_wanted = style.blur.enabled and style.blur.passes > 0 and style.blur.radius > 0.0 and any_translucent;
+        var blur_bufs: ?*OutputBlurBuffers = null;
+        if (blur_wanted) {
+            if (self.getOrCreateOutputBuffers(wlr_output)) |bufs| {
+                if (bufs.ensure(fb_w, fb_h, style.blur.passes)) {
+                    blur_bufs = bufs;
+                }
+            }
+        }
+
+        const target_fbo: c.GLuint = if (blur_bufs) |b| b.scene_fbo else output_fbo;
+
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, self.quad_vbo);
+        c.glEnableVertexAttribArray(0);
+        c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 0, null);
+        c.glDisable(c.GL_SCISSOR_TEST);
+        c.glDisable(c.GL_DEPTH_TEST);
+        c.glEnable(c.GL_BLEND);
+        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
+        c.glViewport(0, 0, fb_w, fb_h);
+
+        // 1. Background (solid or gradient).
+        self.drawBackground(&proj, eff_w, eff_h, style.background);
+
+        // 2. Windows (bottom-to-top): shadow -> backdrop blur -> surface/subsurfaces -> border.
+        const out_x_f: f32 = @floatFromInt(out_box.x);
+        const out_y_f: f32 = @floatFromInt(out_box.y);
+        const bw: f32 = @floatFromInt(@max(style.border_width, 0));
+        const shadow_pad: f32 = if (style.shadow.enabled) style.shadow.range + @max(@abs(style.shadow.offset_x), @abs(style.shadow.offset_y)) else 0.0;
+        const cull_pad = @max(shadow_pad, bw);
+
+        for (visible.items) |t| {
+            const geo = t.anim.current_geo;
+            if (geo.width <= 0.5 or geo.height <= 0.5) continue;
+
+            const wx = geo.x - out_x_f;
+            const wy = geo.y - out_y_f;
+            const ww = geo.width;
+            const wh = geo.height;
+
+            if (wx + ww + cull_pad < 0.0 or wy + wh + cull_pad < 0.0 or
+                wx - cull_pad > eff_w or wy - cull_pad > eff_h)
+            {
+                continue;
+            }
+
+            const eff_op = std.math.clamp(t.anim.current_opacity, 0.0, 1.0);
+            const radius = @min(style.border_radius, @min(ww, wh) * 0.5);
+            const is_focused = focused_toplevel == t;
+
+            // 2a. Drop shadow.
+            if (style.shadow.enabled and style.shadow.range > 0.0 and style.shadow.color.a > 0.001) {
+                self.drawShadow(&proj, wx, wy, ww, wh, radius, eff_op, style.shadow);
+            }
+
+            // 2b. Dual Kawase backdrop blur for translucent windows.
+            if (blur_bufs) |bufs| {
+                if (eff_op < 0.999 and self.blur_down_prog.id != 0 and self.blur_up_prog.id != 0 and self.rounded_blur_prog.id != 0) {
+                    const blurred_tex = self.runDualKawaseBlur(bufs, style.blur.radius);
+                    c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
+                    c.glViewport(0, 0, fb_w, fb_h);
+                    c.glEnable(c.GL_BLEND);
+                    c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+                    self.drawRoundedBlur(
+                        &proj,
+                        blurred_tex,
+                        @floatFromInt(fb_w),
+                        @floatFromInt(fb_h),
+                        wx,
+                        wy,
+                        ww,
+                        wh,
+                        radius,
+                    );
+                }
+            }
+
+            // 2c. Window root surface + subsurfaces + popups.
+            var surface_ctx = SurfaceDrawCtx{
+                .renderer = self,
+                .proj = &proj,
+                .root_surface = t.wlr_surface,
+                .xdg_geo = t.xdg_surface.geometry,
+                .win_rect = .{ .x = wx, .y = wy, .width = ww, .height = wh },
+                .radius = radius,
+                .opacity = eff_op,
+                .time_sec = time_sec,
+                .is_focused = is_focused,
+                .now_ts = now_ts,
+            };
+            c.wlr_xdg_surface_for_each_surface(t.xdg_surface, drawSurfaceCallback, &surface_ctx);
+
+            // 2d. Gradient border.
+            if (bw > 0.0) {
+                const border_paint = if (is_focused) style.border_active else style.border_inactive;
+                self.drawBorder(&proj, wx, wy, ww, wh, bw, radius, eff_op, border_paint);
+            }
+        }
+
+        // 3. Blit offscreen blurred scene buffer back to the output swapchain FBO.
+        if (blur_bufs) |bufs| {
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
+            c.glViewport(0, 0, fb_w, fb_h);
+            c.glDisable(c.GL_BLEND);
+            self.drawBlit(bufs.scene_tex, @floatFromInt(fb_w), @floatFromInt(fb_h));
+        }
+
+        // Restore clean GL state for `wlr_output_add_software_cursors_to_render_pass`.
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
+        c.glViewport(0, 0, fb_w, fb_h);
+        c.glDisable(c.GL_SCISSOR_TEST);
+        c.glEnable(c.GL_BLEND);
+        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+        c.glDisableVertexAttribArray(0);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, 0);
+        c.glUseProgram(0);
+    }
+
+    fn drawBackground(
+        self: *Gles2Renderer,
+        proj: *const [9]f32,
+        eff_w: f32,
+        eff_h: f32,
+        paint: BorderColor,
+    ) void {
+        const p = self.background_prog;
+        if (p.id == 0) return;
+
+        const colors = extractPaintColors(paint);
+        const dir = angleDir(colors.angle_deg);
+
+        c.glUseProgram(p.id);
+        setCommonQuadUniforms(p, proj, 0, 0, eff_w, eff_h, 0, 0, 1, 1);
+        if (p.u_color0 >= 0) c.glUniform4f(p.u_color0, colors.c0.r, colors.c0.g, colors.c0.b, colors.c0.a);
+        if (p.u_color1 >= 0) c.glUniform4f(p.u_color1, colors.c1.r, colors.c1.g, colors.c1.b, colors.c1.a);
+        if (p.u_dir >= 0) c.glUniform2f(p.u_dir, dir[0], dir[1]);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    fn drawShadow(
+        self: *Gles2Renderer,
+        proj: *const [9]f32,
+        wx: f32,
+        wy: f32,
+        ww: f32,
+        wh: f32,
+        radius: f32,
+        opacity: f32,
+        shadow: config_mod.ShadowConfig,
+    ) void {
+        const p = self.shadow_prog;
+        if (p.id == 0) return;
+
+        const range = @max(shadow.range, 1.0);
+        const qx = wx + shadow.offset_x - range;
+        const qy = wy + shadow.offset_y - range;
+        const qw = ww + range * 2.0;
+        const qh = wh + range * 2.0;
+
+        c.glUseProgram(p.id);
+        setCommonQuadUniforms(p, proj, qx, qy, qw, qh, 0, 0, 1, 1);
+        if (p.u_quad_size >= 0) c.glUniform2f(p.u_quad_size, qw, qh);
+        if (p.u_box_size >= 0) c.glUniform2f(p.u_box_size, ww, wh);
+        if (p.u_radius >= 0) c.glUniform1f(p.u_radius, radius);
+        if (p.u_range >= 0) c.glUniform1f(p.u_range, range);
+        if (p.u_color >= 0) c.glUniform4f(p.u_color, shadow.color.r, shadow.color.g, shadow.color.b, shadow.color.a);
+        if (p.u_opacity >= 0) c.glUniform1f(p.u_opacity, opacity);
+        if (p.u_offset >= 0) c.glUniform2f(p.u_offset, shadow.offset_x, shadow.offset_y);
+        if (p.u_clip_interior >= 0) c.glUniform1f(p.u_clip_interior, if (opacity < 0.999) 1.0 else 0.0);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    fn runDualKawaseBlur(self: *Gles2Renderer, bufs: *OutputBlurBuffers, radius: f32) c.GLuint {
+        const passes = bufs.passes;
+        const offset = std.math.clamp(0.5 + radius * 0.25, 0.5, 6.0);
+        c.glDisable(c.GL_BLEND);
+
+        // Downsample chain: scene_tex -> mip[0] -> mip[1] -> ... -> mip[passes-1]
+        var src_tex = bufs.scene_tex;
+        var src_w = bufs.fb_width;
+        var src_h = bufs.fb_height;
+
+        c.glUseProgram(self.blur_down_prog.id);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        if (self.blur_down_prog.u_tex >= 0) c.glUniform1i(self.blur_down_prog.u_tex, 0);
+        if (self.blur_down_prog.u_offset >= 0) c.glUniform1f(self.blur_down_prog.u_offset, offset);
+
+        var i: usize = 0;
+        while (i < passes) : (i += 1) {
+            const dst_w = bufs.mip_widths[i];
+            const dst_h = bufs.mip_heights[i];
+            const dst_w_f: f32 = @floatFromInt(dst_w);
+            const dst_h_f: f32 = @floatFromInt(dst_h);
+            const ortho = buildOrthoProjection(dst_w_f, dst_h_f);
+
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, bufs.mip_fbos[i]);
+            c.glViewport(0, 0, dst_w, dst_h);
+            c.glBindTexture(c.GL_TEXTURE_2D, src_tex);
+
+            setCommonQuadUniforms(self.blur_down_prog, &ortho, 0, 0, dst_w_f, dst_h_f, 0, 0, 1, 1);
+            if (self.blur_down_prog.u_halfpixel >= 0) {
+                c.glUniform2f(
+                    self.blur_down_prog.u_halfpixel,
+                    0.5 / @as(f32, @floatFromInt(src_w)),
+                    0.5 / @as(f32, @floatFromInt(src_h)),
+                );
+            }
+            c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+
+            src_tex = bufs.mip_texs[i];
+            src_w = dst_w;
+            src_h = dst_h;
+        }
+
+        // Upsample chain: mip[passes-1] -> ... -> mip[0]
+        if (passes > 1) {
+            c.glUseProgram(self.blur_up_prog.id);
+            if (self.blur_up_prog.u_tex >= 0) c.glUniform1i(self.blur_up_prog.u_tex, 0);
+            if (self.blur_up_prog.u_offset >= 0) c.glUniform1f(self.blur_up_prog.u_offset, offset);
+
+            var level: usize = passes - 1;
+            while (level > 0) : (level -= 1) {
+                const dst_idx = level - 1;
+                const dst_w = bufs.mip_widths[dst_idx];
+                const dst_h = bufs.mip_heights[dst_idx];
+                const dst_w_f: f32 = @floatFromInt(dst_w);
+                const dst_h_f: f32 = @floatFromInt(dst_h);
+                const ortho = buildOrthoProjection(dst_w_f, dst_h_f);
+
+                c.glBindFramebuffer(c.GL_FRAMEBUFFER, bufs.mip_fbos[dst_idx]);
+                c.glViewport(0, 0, dst_w, dst_h);
+                c.glBindTexture(c.GL_TEXTURE_2D, bufs.mip_texs[level]);
+
+                setCommonQuadUniforms(self.blur_up_prog, &ortho, 0, 0, dst_w_f, dst_h_f, 0, 0, 1, 1);
+                if (self.blur_up_prog.u_halfpixel >= 0) {
+                    c.glUniform2f(
+                        self.blur_up_prog.u_halfpixel,
+                        0.5 / @as(f32, @floatFromInt(bufs.mip_widths[level])),
+                        0.5 / @as(f32, @floatFromInt(bufs.mip_heights[level])),
+                    );
+                }
+                c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+            }
+        }
+
+        c.glBindTexture(c.GL_TEXTURE_2D, 0);
+        return bufs.mip_texs[0];
+    }
+
+    fn drawRoundedBlur(
+        self: *Gles2Renderer,
+        proj: *const [9]f32,
+        blurred_tex: c.GLuint,
+        fb_w: f32,
+        fb_h: f32,
+        wx: f32,
+        wy: f32,
+        ww: f32,
+        wh: f32,
+        radius: f32,
+    ) void {
+        const p = self.rounded_blur_prog;
+        if (p.id == 0) return;
+
+        c.glUseProgram(p.id);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, blurred_tex);
+        setCommonQuadUniforms(p, proj, wx, wy, ww, wh, 0, 0, 1, 1);
+        if (p.u_tex >= 0) c.glUniform1i(p.u_tex, 0);
+        if (p.u_fb_size >= 0) c.glUniform2f(p.u_fb_size, fb_w, fb_h);
+        if (p.u_size >= 0) c.glUniform2f(p.u_size, ww, wh);
+        if (p.u_radius >= 0) c.glUniform1f(p.u_radius, radius);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+        c.glBindTexture(c.GL_TEXTURE_2D, 0);
+    }
+
+    fn drawBorder(
+        self: *Gles2Renderer,
+        proj: *const [9]f32,
+        wx: f32,
+        wy: f32,
+        ww: f32,
+        wh: f32,
+        bw: f32,
+        radius_inner: f32,
+        opacity: f32,
+        paint: BorderColor,
+    ) void {
+        const p = self.border_prog;
+        if (p.id == 0) return;
+
+        const colors = extractPaintColors(paint);
+        const dir = angleDir(colors.angle_deg);
+        const radius_outer: f32 = if (radius_inner > 0.001) radius_inner + bw else 0.0;
+
+        c.glUseProgram(p.id);
+        setCommonQuadUniforms(p, proj, wx - bw, wy - bw, ww + 2.0 * bw, wh + 2.0 * bw, 0, 0, 1, 1);
+        if (p.u_outer_size >= 0) c.glUniform2f(p.u_outer_size, ww + 2.0 * bw, wh + 2.0 * bw);
+        if (p.u_inner_size >= 0) c.glUniform2f(p.u_inner_size, ww, wh);
+        if (p.u_radius_inner >= 0) c.glUniform1f(p.u_radius_inner, radius_inner);
+        if (p.u_radius_outer >= 0) c.glUniform1f(p.u_radius_outer, radius_outer);
+        if (p.u_color0 >= 0) c.glUniform4f(p.u_color0, colors.c0.r, colors.c0.g, colors.c0.b, colors.c0.a);
+        if (p.u_color1 >= 0) c.glUniform4f(p.u_color1, colors.c1.r, colors.c1.g, colors.c1.b, colors.c1.a);
+        if (p.u_dir >= 0) c.glUniform2f(p.u_dir, dir[0], dir[1]);
+        if (p.u_opacity >= 0) c.glUniform1f(p.u_opacity, opacity);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    fn drawBlit(self: *Gles2Renderer, src_tex: c.GLuint, fb_w: f32, fb_h: f32) void {
+        const p = self.blit_prog;
+        if (p.id == 0) return;
+        const ortho = buildOrthoProjection(fb_w, fb_h);
+
+        c.glUseProgram(p.id);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, src_tex);
+        setCommonQuadUniforms(p, &ortho, 0, 0, fb_w, fb_h, 0, 0, 1, 1);
+        if (p.u_tex >= 0) c.glUniform1i(p.u_tex, 0);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+        c.glBindTexture(c.GL_TEXTURE_2D, 0);
+    }
+
+    fn drawSurfaceTexture(
+        self: *Gles2Renderer,
+        proj: *const [9]f32,
+        attribs: c.wlr_gles2_texture_attribs,
+        dst: RectF,
+        tex_u0: f32,
+        tex_v0: f32,
+        tex_du: f32,
+        tex_dv: f32,
+        radius: f32,
+        opacity: f32,
+        clip_rect: ?RectF,
+        clip_radius: f32,
+        allow_custom: bool,
+        time_sec: f32,
+        is_focused: bool,
+    ) void {
+        const is_oes = attribs.target == c.GL_TEXTURE_EXTERNAL_OES;
+        const prog: Program = if (is_oes)
+            (if (allow_custom and self.custom_oes_prog.id != 0) self.custom_oes_prog else self.rounded_tex_oes_prog)
+        else
+            (if (allow_custom and self.custom_prog.id != 0) self.custom_prog else self.rounded_tex_prog);
+        if (prog.id == 0) return;
+
+        c.glUseProgram(prog.id);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(attribs.target, attribs.tex);
+        c.glTexParameteri(attribs.target, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(attribs.target, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(attribs.target, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(attribs.target, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+
+        setCommonQuadUniforms(prog, proj, dst.x, dst.y, dst.width, dst.height, tex_u0, tex_v0, tex_du, tex_dv);
+        if (prog.u_tex >= 0) c.glUniform1i(prog.u_tex, 0);
+        if (prog.u_size >= 0) c.glUniform2f(prog.u_size, dst.width, dst.height);
+        if (prog.u_radius >= 0) c.glUniform1f(prog.u_radius, radius);
+        if (prog.u_opacity >= 0) c.glUniform1f(prog.u_opacity, opacity);
+        if (prog.u_has_alpha >= 0) c.glUniform1f(prog.u_has_alpha, if (attribs.has_alpha) 1.0 else 0.0);
+        if (prog.u_time >= 0) c.glUniform1f(prog.u_time, time_sec);
+        if (prog.u_focused >= 0) c.glUniform1f(prog.u_focused, if (is_focused) 1.0 else 0.0);
+
+        if (clip_rect) |cr| {
+            if (prog.u_clip_enabled >= 0) c.glUniform1f(prog.u_clip_enabled, 1.0);
+            if (prog.u_clip_offset >= 0) c.glUniform2f(prog.u_clip_offset, dst.x - cr.x, dst.y - cr.y);
+            if (prog.u_clip_size >= 0) c.glUniform2f(prog.u_clip_size, cr.width, cr.height);
+            if (prog.u_clip_radius >= 0) c.glUniform1f(prog.u_clip_radius, clip_radius);
+        } else {
+            if (prog.u_clip_enabled >= 0) c.glUniform1f(prog.u_clip_enabled, 0.0);
+        }
+
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+        c.glBindTexture(attribs.target, 0);
+    }
+};
+
+const SurfaceDrawCtx = struct {
+    renderer: *Gles2Renderer,
+    proj: *const [9]f32,
+    root_surface: *c.wlr_surface,
+    xdg_geo: c.wlr_box,
+    win_rect: RectF,
+    radius: f32,
+    opacity: f32,
+    time_sec: f32,
+    is_focused: bool,
+    now_ts: c.timespec,
+};
+
+fn drawSurfaceCallback(
+    surface_c: ?*c.wlr_surface,
+    sx: c_int,
+    sy: c_int,
+    user_data: ?*anyopaque,
+) callconv(.c) void {
+    const surface: *c.wlr_surface = @ptrCast(surface_c orelse return);
+    const ctx: *SurfaceDrawCtx = @ptrCast(@alignCast(user_data orelse return));
+
+    c.wlr_surface_send_frame_done(surface, &ctx.now_ts);
+
+    const texture_c = c.wlr_surface_get_texture(surface) orelse return;
+    const texture: *c.wlr_texture = @ptrCast(texture_c);
+    if (!c.wlr_texture_is_gles2(texture)) return;
+
+    var attribs: c.wlr_gles2_texture_attribs = undefined;
+    c.wlr_gles2_texture_get_attribs(texture, &attribs);
+    if (attribs.tex == 0) return;
+
+    var src_box: c.wlr_fbox = undefined;
+    c.wlr_surface_get_buffer_source_box(surface, &src_box);
+
+    const tex_w: f32 = if (texture.width > 0) @floatFromInt(texture.width) else 1.0;
+    const tex_h: f32 = if (texture.height > 0) @floatFromInt(texture.height) else 1.0;
+    var tex_u0: f32 = @floatCast(src_box.x / tex_w);
+    var tex_v0: f32 = @floatCast(src_box.y / tex_h);
+    var tex_du: f32 = if (src_box.width > 0.0) @floatCast(src_box.width / tex_w) else 1.0;
+    var tex_dv: f32 = if (src_box.height > 0.0) @floatCast(src_box.height / tex_h) else 1.0;
+
+    const surf_w: f32 = @floatFromInt(@max(surface.current.width, 1));
+    const surf_h: f32 = @floatFromInt(@max(surface.current.height, 1));
+    const base_w: f32 = if (ctx.xdg_geo.width > 0) @floatFromInt(ctx.xdg_geo.width) else surf_w;
+    const base_h: f32 = if (ctx.xdg_geo.height > 0) @floatFromInt(ctx.xdg_geo.height) else surf_h;
+    const scale_x = ctx.win_rect.width / @max(base_w, 1.0);
+    const scale_y = ctx.win_rect.height / @max(base_h, 1.0);
+
+    const is_root = surface == ctx.root_surface;
+    const is_popup = !is_root and c.wlr_xdg_popup_try_from_wlr_surface(surface) != null;
+
+    var dst: RectF = undefined;
+    if (is_root and ctx.xdg_geo.width > 0 and ctx.xdg_geo.height > 0) {
+        const fx0 = @as(f32, @floatFromInt(ctx.xdg_geo.x)) / surf_w;
+        const fy0 = @as(f32, @floatFromInt(ctx.xdg_geo.y)) / surf_h;
+        const fw = @as(f32, @floatFromInt(ctx.xdg_geo.width)) / surf_w;
+        const fh = @as(f32, @floatFromInt(ctx.xdg_geo.height)) / surf_h;
+        tex_u0 += fx0 * tex_du;
+        tex_v0 += fy0 * tex_dv;
+        tex_du *= fw;
+        tex_dv *= fh;
+        dst = ctx.win_rect;
+    } else if (is_root) {
+        dst = ctx.win_rect;
+    } else {
+        dst = .{
+            .x = ctx.win_rect.x + @as(f32, @floatFromInt(sx - ctx.xdg_geo.x)) * scale_x,
+            .y = ctx.win_rect.y + @as(f32, @floatFromInt(sy - ctx.xdg_geo.y)) * scale_y,
+            .width = surf_w * scale_x,
+            .height = surf_h * scale_y,
+        };
+    }
+
+    ctx.renderer.drawSurfaceTexture(
+        ctx.proj,
+        attribs,
+        dst,
+        tex_u0,
+        tex_v0,
+        tex_du,
+        tex_dv,
+        if (is_root) ctx.radius else 0.0,
+        ctx.opacity,
+        if (!is_root and !is_popup) ctx.win_rect else null,
+        ctx.radius,
+        is_root,
+        ctx.time_sec,
+        ctx.is_focused,
+    );
+}
+
+fn createColorTarget(w: i32, h: i32, out_fbo: *c.GLuint, out_tex: *c.GLuint) bool {
+    var tex: c.GLuint = 0;
+    c.glGenTextures(1, &tex);
+    c.glBindTexture(c.GL_TEXTURE_2D, tex);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+    c.glTexImage2D(
+        c.GL_TEXTURE_2D,
+        0,
+        c.GL_RGBA,
+        w,
+        h,
+        0,
+        c.GL_RGBA,
+        c.GL_UNSIGNED_BYTE,
+        null,
+    );
+    c.glBindTexture(c.GL_TEXTURE_2D, 0);
+
+    var fbo: c.GLuint = 0;
+    c.glGenFramebuffers(1, &fbo);
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
+    c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, tex, 0);
+    const status = c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER);
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+
+    if (status != c.GL_FRAMEBUFFER_COMPLETE) {
+        c.glDeleteFramebuffers(1, &fbo);
+        c.glDeleteTextures(1, &tex);
+        return false;
+    }
+
+    out_fbo.* = fbo;
+    out_tex.* = tex;
+    return true;
+}
+
+fn compileShader(
+    gpa: std.mem.Allocator,
+    shader_type: c.GLenum,
+    source: [:0]const u8,
+    label: []const u8,
+) !c.GLuint {
+    const shader = c.glCreateShader(shader_type);
+    if (shader == 0) return error.ShaderCreateFailed;
+
+    var ptrs = [_][*c]const c.GLchar{source.ptr};
+    var lengths = [_]c.GLint{@intCast(source.len)};
+    c.glShaderSource(shader, 1, &ptrs, &lengths);
+    c.glCompileShader(shader);
+
+    var ok: c.GLint = 0;
+    c.glGetShaderiv(shader, c.GL_COMPILE_STATUS, &ok);
+    if (ok == c.GL_FALSE) {
+        var log_len: c.GLint = 0;
+        c.glGetShaderiv(shader, c.GL_INFO_LOG_LENGTH, &log_len);
+        if (log_len > 1) {
+            if (gpa.alloc(u8, @intCast(log_len))) |buf| {
+                defer gpa.free(buf);
+                var written: c.GLsizei = 0;
+                c.glGetShaderInfoLog(shader, log_len, &written, buf.ptr);
+                const msg = std.mem.trim(u8, buf[0..@intCast(@max(written, 0))], " \t\r\n\x00");
+                wlrLog(c.WLR_ERROR, "sandwm: shader '{s}' compile error: {s}", .{ label, msg });
+            } else |_| {}
+        } else {
+            wlrLog(c.WLR_ERROR, "sandwm: shader '{s}' compile failed", .{label});
+        }
+        c.glDeleteShader(shader);
+        return error.ShaderCompileFailed;
+    }
+
+    return shader;
+}
+
+fn linkProgram(
+    gpa: std.mem.Allocator,
+    vert_src: [:0]const u8,
+    frag_src: [:0]const u8,
+    label: []const u8,
+) !Program {
+    const vert = try compileShader(gpa, c.GL_VERTEX_SHADER, vert_src, label);
+    defer c.glDeleteShader(vert);
+    const frag = try compileShader(gpa, c.GL_FRAGMENT_SHADER, frag_src, label);
+    defer c.glDeleteShader(frag);
+
+    const prog = c.glCreateProgram();
+    if (prog == 0) return error.ProgramCreateFailed;
+    errdefer c.glDeleteProgram(prog);
+
+    c.glAttachShader(prog, vert);
+    c.glAttachShader(prog, frag);
+    c.glBindAttribLocation(prog, 0, "a_pos");
+    c.glLinkProgram(prog);
+
+    var ok: c.GLint = 0;
+    c.glGetProgramiv(prog, c.GL_LINK_STATUS, &ok);
+    if (ok == c.GL_FALSE) {
+        var log_len: c.GLint = 0;
+        c.glGetProgramiv(prog, c.GL_INFO_LOG_LENGTH, &log_len);
+        if (log_len > 1) {
+            if (gpa.alloc(u8, @intCast(log_len))) |buf| {
+                defer gpa.free(buf);
+                var written: c.GLsizei = 0;
+                c.glGetProgramInfoLog(prog, log_len, &written, buf.ptr);
+                const msg = std.mem.trim(u8, buf[0..@intCast(@max(written, 0))], " \t\r\n\x00");
+                wlrLog(c.WLR_ERROR, "sandwm: program '{s}' link error: {s}", .{ label, msg });
+            } else |_| {}
+        } else {
+            wlrLog(c.WLR_ERROR, "sandwm: program '{s}' link failed", .{label});
+        }
+        return error.ProgramLinkFailed;
+    }
+
+    return Program.initFrom(prog);
+}
+
+fn setCommonQuadUniforms(
+    p: Program,
+    proj: *const [9]f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tex_u0: f32,
+    tex_v0: f32,
+    tex_du: f32,
+    tex_dv: f32,
+) void {
+    if (p.u_proj >= 0) c.glUniformMatrix3fv(p.u_proj, 1, c.GL_FALSE, proj);
+    if (p.u_rect >= 0) c.glUniform4f(p.u_rect, x, y, w, h);
+    if (p.u_tex_rect >= 0) c.glUniform4f(p.u_tex_rect, tex_u0, tex_v0, tex_du, tex_dv);
+}
+
+const PaintColors = struct {
+    c0: Color,
+    c1: Color,
+    angle_deg: f32,
+};
+
+fn extractPaintColors(paint: BorderColor) PaintColors {
+    return switch (paint) {
+        .solid => |col| .{ .c0 = col, .c1 = col, .angle_deg = 0.0 },
+        .gradient => |grad| .{ .c0 = grad.colors[0], .c1 = grad.colors[1], .angle_deg = grad.angle_deg },
+    };
+}
+
+fn angleDir(angle_deg: f32) [2]f32 {
+    const rad = angle_deg * (std.math.pi / 180.0);
+    return .{ @cos(rad), @sin(rad) };
+}
+
+pub fn buildOrthoProjection(width: f32, height: f32) [9]f32 {
+    return buildOutputProjection(width, height, @intCast(c.WL_OUTPUT_TRANSFORM_NORMAL));
+}
+
+pub fn buildOutputProjection(
+    eff_w: f32,
+    eff_h: f32,
+    transform: c.enum_wl_output_transform,
+) [9]f32 {
+    const sx = 2.0 / @max(eff_w, 1.0);
+    const sy = 2.0 / @max(eff_h, 1.0);
+
+    // Maps logical [0..eff_w, 0..eff_h] -> NDC [-1..1, -1..1] with top-left (0,0)
+    // at (-1, -1), then applies the output transform in NDC.
+    const t: [4]f32 = switch (transform) {
+        c.WL_OUTPUT_TRANSFORM_90 => .{ 0.0, 1.0, -1.0, 0.0 },
+        c.WL_OUTPUT_TRANSFORM_180 => .{ -1.0, 0.0, 0.0, -1.0 },
+        c.WL_OUTPUT_TRANSFORM_270 => .{ 0.0, -1.0, 1.0, 0.0 },
+        c.WL_OUTPUT_TRANSFORM_FLIPPED => .{ -1.0, 0.0, 0.0, 1.0 },
+        c.WL_OUTPUT_TRANSFORM_FLIPPED_90 => .{ 0.0, 1.0, 1.0, 0.0 },
+        c.WL_OUTPUT_TRANSFORM_FLIPPED_180 => .{ 1.0, 0.0, 0.0, -1.0 },
+        c.WL_OUTPUT_TRANSFORM_FLIPPED_270 => .{ 0.0, -1.0, -1.0, 0.0 },
+        else => .{ 1.0, 0.0, 0.0, 1.0 },
+    };
+
+    // Column-major 3x3: M_ndc * [sx 0 -1; 0 sy -1; 0 0 1]
+    return .{
+        t[0] * sx, t[2] * sx, 0.0,
+        t[1] * sy, t[3] * sy, 0.0,
+        -t[0] - t[1], -t[2] - t[3], 1.0,
+    };
+}
+
+fn nsToTimespec(now_ns: u64) c.timespec {
+    return .{
+        .tv_sec = @intCast(now_ns / std.time.ns_per_s),
+        .tv_nsec = @intCast(now_ns % std.time.ns_per_s),
+    };
+}
+
+fn wlrLog(importance: c_int, comptime fmt: []const u8, args: anytype) void {
+    const msg = std.fmt.allocPrintZ(std.heap.c_allocator, fmt, args) catch return;
+    defer std.heap.c_allocator.free(msg);
+    c._wlr_log(@intCast(importance), "%s", msg.ptr);
+}

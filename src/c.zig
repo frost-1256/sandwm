@@ -16,7 +16,12 @@ pub const c = @cImport({
     // wlroots
     @cInclude("wlr/backend.h");
     @cInclude("wlr/render/allocator.h");
+    @cInclude("wlr/render/egl.h");
+    @cInclude("wlr/render/gles2.h");
+    @cInclude("wlr/render/pass.h");
     @cInclude("wlr/render/wlr_renderer.h");
+    @cInclude("wlr/render/wlr_texture.h");
+    @cInclude("wlr/types/wlr_buffer.h");
     @cInclude("wlr/types/wlr_compositor.h");
     @cInclude("wlr/types/wlr_cursor.h");
     @cInclude("wlr/types/wlr_data_device.h");
@@ -32,6 +37,12 @@ pub const c = @cImport({
     @cInclude("wlr/types/wlr_xdg_shell.h");
     @cInclude("wlr/util/edges.h");
     @cInclude("wlr/util/log.h");
+    @cInclude("wlr/util/transform.h");
+
+    // OpenGL ES 2.0 / EGL (used by the custom GLES2 renderer)
+    @cInclude("EGL/egl.h");
+    @cInclude("GLES2/gl2.h");
+    @cInclude("GLES2/gl2ext.h");
 
     // Input / keyboard handling
     @cInclude("xkbcommon/xkbcommon.h");

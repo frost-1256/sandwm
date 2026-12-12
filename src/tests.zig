@@ -3,13 +3,16 @@
 
 const std = @import("std");
 const c = @import("c.zig").c;
+const animation = @import("animation.zig");
 const config_mod = @import("config.zig");
 const engine_mod = @import("script/engine.zig");
+const gles2_mod = @import("render/gles2.zig");
 const layout_mod = @import("layout/engine.zig");
 const dwindle_mod = @import("layout/dwindle.zig");
 const master_mod = @import("layout/master.zig");
 const luajit_mod = @import("script/luajit.zig");
 const runtime_mod = @import("script/runtime.zig");
+const shaders = @import("render/shaders.zig");
 const workspace_mod = @import("workspace.zig");
 
 const Color = config_mod.Color;
@@ -911,4 +914,256 @@ test "9. Reload requested from inside a Lua layout is deferred until the layout 
     try expectRect(out[0], .{ .x = 0, .y = 0, .width = 800, .height = 600 });
     // The deferred reload ran after the layout call returned.
     try std.testing.expectEqual(@as(i32, 7), rt.config.style.gaps_in);
+}
+
+// ============================================================================
+// Phase 4: animation engine, GLES2 style config, and shader integrity
+// ============================================================================
+
+test "10a. Built-in easings including ease_out_expo and spring" {
+    const easings = [_][]const u8{
+        "linear",
+        "ease_out_cubic",
+        "ease_in_out_cubic",
+        "ease_out_expo",
+        "spring",
+    };
+
+    for (easings) |name| {
+        const b = BuiltinEasing.fromString(name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), b.eval(0.0), 0.0001);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), b.eval(1.0), 0.0001);
+        const mid = b.eval(0.5);
+        try std.testing.expect(!std.math.isNan(mid) and !std.math.isInf(mid));
+        try std.testing.expect(mid > 0.0);
+    }
+
+    try std.testing.expectApproxEqAbs(
+        @as(f32, 0.5),
+        BuiltinEasing.linear.eval(0.5),
+        0.0001,
+    );
+    try std.testing.expectApproxEqAbs(
+        @as(f32, 0.875),
+        BuiltinEasing.ease_out_cubic.eval(0.5),
+        0.0001,
+    );
+    try std.testing.expectApproxEqAbs(
+        @as(f32, 1.0 - @exp2(@as(f32, -5.0))),
+        BuiltinEasing.ease_out_expo.eval(0.5),
+        0.0001,
+    );
+}
+
+test "10b. Animation interpolation, completion, disabled snap, and any_active idle tracking" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\sand.animations = {
+        \\  enabled = true,
+        \\  duration_ms = 200,
+        \\  easing = "linear",
+        \\}
+    , "anim_linear");
+
+    var anim = animation.WindowAnim{};
+    var engine = animation.Engine{};
+    const anim_list = [_]*animation.WindowAnim{&anim};
+
+    // Initial placement snaps geometry immediately and fades opacity in from 0.
+    const r0 = animation.RectF{ .x = 10, .y = 20, .width = 400, .height = 300 };
+    try std.testing.expect(anim.animateTo(r0, 1.0, rt.config.animations, 1_000_000_000));
+    engine.markActive();
+    try std.testing.expect(animation.RectF.approxEql(anim.current_geo, r0, 0.001));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), anim.current_opacity, 0.001);
+
+    // Midpoint (100ms of 200ms) -> opacity 0.5, still active.
+    try std.testing.expect(engine.tick(1_100_000_000, &anim_list, &rt));
+    try std.testing.expect(engine.any_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), anim.current_opacity, 0.001);
+
+    // Completion (>= 200ms) -> snaps to target and sets any_active = false.
+    try std.testing.expect(!engine.tick(1_200_000_000, &anim_list, &rt));
+    try std.testing.expect(!engine.any_active);
+    try std.testing.expect(!anim.active);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), anim.current_opacity, 0.001);
+
+    // Subsequent re-layout animates geometry smoothly from r0 -> r1.
+    const r1 = animation.RectF{ .x = 110, .y = 120, .width = 800, .height = 500 };
+    try std.testing.expect(anim.animateTo(r1, 0.8, rt.config.animations, 2_000_000_000));
+    engine.markActive();
+
+    try std.testing.expect(engine.tick(2_100_000_000, &anim_list, &rt));
+    try std.testing.expect(engine.any_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 60.0), anim.current_geo.x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 70.0), anim.current_geo.y, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 600.0), anim.current_geo.width, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0), anim.current_geo.height, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), anim.current_opacity, 0.001);
+
+    try std.testing.expect(!engine.tick(2_250_000_000, &anim_list, &rt));
+    try std.testing.expect(!engine.any_active);
+    try std.testing.expect(animation.RectF.approxEql(anim.current_geo, r1, 0.001));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), anim.current_opacity, 0.001);
+
+    // Disabled animations snap immediately.
+    try rt.loadString("sand.animations = { enabled = false }", "anim_disabled");
+    const r2 = animation.RectF{ .x = 0, .y = 0, .width = 1280, .height = 720 };
+    try std.testing.expect(!anim.animateTo(r2, 1.0, rt.config.animations, 3_000_000_000));
+    try std.testing.expect(animation.RectF.approxEql(anim.current_geo, r2, 0.001));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), anim.current_opacity, 0.001);
+}
+
+test "10c. Animation custom Lua easing and safe fallback on Lua error/NaN/Inf" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    // Custom quadratic easing in animation step.
+    try rt.loadString(
+        \\sand.animations = {
+        \\  enabled = true,
+        \\  duration_ms = 200,
+        \\  easing = function(t) return t * t end,
+        \\}
+    , "anim_custom");
+
+    var anim = animation.WindowAnim{};
+    anim.snap(.{ .x = 0, .y = 0, .width = 100, .height = 100 }, 1.0);
+    _ = anim.animateTo(.{ .x = 200, .y = 0, .width = 300, .height = 100 }, 1.0, rt.config.animations, 1_000_000_000);
+    _ = anim.step(1_100_000_000, &rt); // t = 0.5 -> t*t = 0.25
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), anim.current_geo.x, 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 150.0), anim.current_geo.width, 0.05);
+
+    // Error / NaN / Inf custom easings must fall back safely to ease_out_cubic.
+    const expected_mid = BuiltinEasing.ease_out_cubic.eval(0.5);
+
+    try rt.loadString(
+        \\sand.animations = {
+        \\  enabled = true,
+        \\  duration_ms = 200,
+        \\  easing = function(t) error("boom") end,
+        \\}
+    , "anim_err");
+    try std.testing.expectApproxEqAbs(expected_mid, rt.evalEasing(0.5), 0.0001);
+
+    try rt.loadString(
+        \\sand.animations = {
+        \\  enabled = true,
+        \\  duration_ms = 200,
+        \\  easing = function(t) return 0 / 0 end,
+        \\}
+    , "anim_nan");
+    try std.testing.expectApproxEqAbs(expected_mid, rt.evalEasing(0.5), 0.0001);
+
+    try rt.loadString(
+        \\sand.animations = {
+        \\  enabled = true,
+        \\  duration_ms = 200,
+        \\  easing = function(t) return 1 / 0 end,
+        \\}
+    , "anim_inf");
+    try std.testing.expectApproxEqAbs(expected_mid, rt.evalEasing(0.5), 0.0001);
+}
+
+test "11. StyleConfig background & custom_shader parsing and hot reload" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const dir_abs = try tmp_dir.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir_abs);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ dir_abs, "init.lua" });
+    defer std.testing.allocator.free(file_path);
+
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    // Default StyleConfig has dark slate gradient background and null custom_shader.
+    switch (rt.config.style.background) {
+        .gradient => |g| try std.testing.expectApproxEqAbs(@as(f32, 135.0), g.angle_deg, 0.001),
+        .solid => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), rt.config.style.custom_shader);
+
+    try tmp_dir.dir.writeFile(.{
+        .sub_path = "init.lua",
+        .data =
+        \\sand.style = {
+        \\  background = { "#101020", "#202040", angle = 90 },
+        \\  custom_shader = "precision mediump float; uniform sampler2D u_tex; varying vec2 v_tex_uv; void main() { gl_FragColor = texture2D(u_tex, v_tex_uv); }",
+        \\}
+        ,
+    });
+    try rt.loadFile(file_path);
+
+    switch (rt.config.style.background) {
+        .gradient => |g| {
+            try std.testing.expectApproxEqAbs(@as(f32, 90.0), g.angle_deg, 0.001);
+            try std.testing.expectApproxEqAbs(@as(f32, 0x20) / 255.0, g.colors[1].r, 0.001);
+        },
+        .solid => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(rt.config.style.custom_shader != null);
+
+    // Invalid custom_shader type during hot reload rolls back safely.
+    try tmp_dir.dir.writeFile(.{
+        .sub_path = "init.lua",
+        .data = "sand.style = { background = '#ffffff', custom_shader = 123 }",
+    });
+    rt.requestReload();
+    try std.testing.expect(rt.config.style.custom_shader != null);
+    switch (rt.config.style.background) {
+        .gradient => {},
+        .solid => return error.TestUnexpectedResult,
+    }
+
+    // Valid hot reload to solid background and cleared custom_shader.
+    try tmp_dir.dir.writeFile(.{
+        .sub_path = "init.lua",
+        .data = "sand.style = { background = '#181825', custom_shader = nil }",
+    });
+    rt.requestReload();
+    switch (rt.config.style.background) {
+        .solid => |col| try std.testing.expectApproxEqAbs(@as(f32, 0x25) / 255.0, col.b, 0.001),
+        .gradient => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), rt.config.style.custom_shader);
+}
+
+test "12. GLES2 shader sources, OES rewriting, and projection math" {
+    for (shaders.all_builtin_sources, 0..) |src, idx| {
+        try std.testing.expect(src.len > 0);
+        try std.testing.expect(std.mem.indexOf(u8, src, "main()") != null);
+        if (idx == 0) {
+            try std.testing.expect(std.mem.indexOf(u8, src, "gl_Position") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, src, "gl_FragColor") != null);
+        }
+    }
+
+    try std.testing.expect(std.mem.indexOf(u8, shaders.rounded_tex_oes_frag, "GL_OES_EGL_image_external") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shaders.rounded_tex_oes_frag, "samplerExternalOES") != null);
+
+    const custom_2d =
+        \\precision mediump float;
+        \\uniform sampler2D u_tex;
+        \\varying vec2 v_tex_uv;
+        \\void main() { gl_FragColor = texture2D(u_tex, v_tex_uv); }
+    ;
+    const custom_oes = try shaders.buildCustomOesSource(std.testing.allocator, custom_2d);
+    defer std.testing.allocator.free(custom_oes);
+
+    try std.testing.expect(std.mem.indexOf(u8, custom_oes, "#extension GL_OES_EGL_image_external : require") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_oes, "samplerExternalOES u_tex;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom_oes, "sampler2D") == null);
+
+    const proj = gles2_mod.buildOrthoProjection(1000.0, 500.0);
+    // (0, 0) -> (-1, -1), (1000, 500) -> (1, 1)
+    try std.testing.expectApproxEqAbs(@as(f32, 0.002), proj[0], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.004), proj[4], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), proj[6], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), proj[7], 0.0001);
 }
