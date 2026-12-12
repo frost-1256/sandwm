@@ -129,6 +129,7 @@ fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
 
     const now_ns = animation.monotonicNowNs();
     _ = server.tickAnimations(now_ns);
+    server.prepareVisibleDecorations();
 
     if (server.gles2) |gles2| {
         var state: c.wlr_output_state = undefined;
@@ -147,6 +148,7 @@ fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
                 server.workspaces.active,
                 server.focused,
                 server.runtime.config.style,
+                server.runtime.config.decoration.enabled,
                 &state,
                 now_ns,
             );

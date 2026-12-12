@@ -230,6 +230,71 @@ pub const blit_frag: [:0]const u8 =
     \\}
 ;
 
+pub const rect_frag: [:0]const u8 =
+    \\precision mediump float;
+    \\uniform vec2 u_size;
+    \\uniform float u_radius;
+    \\uniform vec4 u_color0;
+    \\uniform vec4 u_color1;
+    \\uniform vec2 u_dir;
+    \\uniform float u_opacity;
+    \\varying vec2 v_uv;
+    \\varying vec2 v_local_px;
+    \\
+    \\float sdRoundedBox(vec2 p, vec2 b, float r) {
+    \\    vec2 q = abs(p) - b + vec2(r);
+    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    \\}
+    \\
+    \\void main() {
+    \\    vec2 p = v_local_px - u_size * 0.5;
+    \\    float r = min(u_radius, min(u_size.x, u_size.y) * 0.5);
+    \\    float mask = 1.0;
+    \\    if (r > 0.001) {
+    \\        float d = sdRoundedBox(p, u_size * 0.5, r);
+    \\        mask = 1.0 - smoothstep(-0.5, 0.5, d);
+    \\    }
+    \\    float t = clamp(dot(v_uv - vec2(0.5), u_dir) + 0.5, 0.0, 1.0);
+    \\    vec4 col = mix(u_color0, u_color1, t);
+    \\    float a = col.a * mask * u_opacity;
+    \\    gl_FragColor = vec4(col.rgb * a, a);
+    \\}
+;
+
+pub const line_frag: [:0]const u8 =
+    \\precision mediump float;
+    \\uniform vec2 u_p0;
+    \\uniform vec2 u_p1;
+    \\uniform float u_half_width;
+    \\uniform vec4 u_color;
+    \\uniform float u_opacity;
+    \\varying vec2 v_local_px;
+    \\
+    \\void main() {
+    \\    vec2 pa = v_local_px - u_p0;
+    \\    vec2 ba = u_p1 - u_p0;
+    \\    float denom = dot(ba, ba);
+    \\    float h = denom > 0.0001 ? clamp(dot(pa, ba) / denom, 0.0, 1.0) : 0.0;
+    \\    float d = length(pa - ba * h) - u_half_width;
+    \\    float mask = 1.0 - smoothstep(-0.5, 0.5, d);
+    \\    float a = u_color.a * mask * u_opacity;
+    \\    gl_FragColor = vec4(u_color.rgb * a, a);
+    \\}
+;
+
+pub const text_frag: [:0]const u8 =
+    \\precision mediump float;
+    \\uniform sampler2D u_tex;
+    \\uniform vec4 u_color;
+    \\uniform float u_opacity;
+    \\varying vec2 v_tex_uv;
+    \\
+    \\void main() {
+    \\    float alpha = texture2D(u_tex, v_tex_uv).a * u_color.a * u_opacity;
+    \\    gl_FragColor = vec4(u_color.rgb * alpha, alpha);
+    \\}
+;
+
 pub const all_builtin_sources = [_][:0]const u8{
     quad_vert,
     background_frag,
@@ -241,6 +306,9 @@ pub const all_builtin_sources = [_][:0]const u8{
     rounded_tex_oes_frag,
     border_frag,
     blit_frag,
+    rect_frag,
+    line_frag,
+    text_frag,
 };
 
 /// Rewrites a user-provided GLSL ES 1.00 fragment shader (`sampler2D`) into

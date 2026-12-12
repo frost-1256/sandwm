@@ -389,6 +389,90 @@ sand.style.custom_shader = [[
 ]]
 ```
 
+### `sand.decoration` and `sand.register_shader`
+
+sandwm provides a programmable window decoration API so titlebars, borders,
+caption buttons, hover glows, click/double-click actions, and custom GLSL ES
+1.00 shaders can all be implemented in Lua. When `enabled` is `false` (the
+default), `sand.style` borders are used directly.
+
+#### Windows 7 Aero Glass example (`examples/aero7.lua`)
+
+Run sandwm with the included Windows 7 Aero Glass theme:
+
+```sh
+./zig-out/bin/sandwm -c examples/aero7.lua -s odango
+```
+
+`examples/aero7.lua` implements frosted backdrop blur, a diagonal glass-sheen
+custom GLSL fragment shader (`aero_glass`), double-bevel glass borders, a
+draggable titlebar with double-click fullscreen toggle, drop-shadowed title
+text, and top-right Windows 7 caption buttons (`—`, `□`, `×`) with hover glows.
+
+#### `sand.register_shader(name, glsl_fragment_src)`
+
+Registers a named GLSL ES 1.00 fragment shader usable via `ui:shader(name, ...)`.
+Compile/link errors are logged and the shader is safely skipped without
+crashing the compositor.
+
+Available uniforms:
+
+| Uniform | Type | Meaning |
+|---------|------|---------|
+| `u_size` | `vec2` | quad size in pixels |
+| `u_radius` | `float` | `opts.radius` |
+| `u_time` | `float` | seconds since startup |
+| `u_focused` | `float` | `1.0` if window is focused, `0.0` otherwise |
+| `u_params` | `vec4` | `opts.params` (`{ p0, p1, p2, p3 }`) |
+| `u_opacity` | `float` | animated window opacity |
+
+Varyings: `v_uv` (`0..1`), `v_local_px` (`0..u_size`).
+
+#### `sand.decoration`
+
+```lua
+sand.decoration = {
+    enabled = true,
+    insets = { top = 30, right = 6, bottom = 6, left = 6 }, -- or function(win) ... end
+    draw = function(win, ui)
+        -- accumulate draw commands and hit regions
+    end,
+}
+```
+
+- `enabled` (`bool`, default `false`): enables programmable decorations.
+- `insets`: `{ top, right, bottom, left }` table or `function(win)` returning
+  one. Client windows are sized to `(outer_w - left - right, outer_h - top - bottom)`
+  and placed at `(outer_x + left, outer_y + top)`. Fullscreen windows
+  automatically use `{ 0, 0, 0, 0 }`.
+- `draw(win, ui)`: evaluated only when `(w, h, focused, floating, title, hovered, pressed, config)`
+  changes; normal frames render directly from the per-window command cache
+  without invoking Lua. Errors in `insets` or `draw` are logged and safely fall
+  back to zero insets / empty decorations.
+
+`win` exposes fields `app_id`, `title`, `focused`, `floating`, `fullscreen`,
+`workspace`, `id`, and methods `win:close()`, `win:toggle_floating()`,
+`win:toggle_fullscreen()`, `win:set_floating(b)`, `win:set_fullscreen(b)`,
+`win:set_opacity(a)`.
+
+`ui` exposes fields `ui.w`, `ui.h`, `ui.insets` (`{ top, right, bottom, left }`),
+`ui.hovered` (region id or `nil`), `ui.pressed` (region id or `nil`), and methods:
+
+| Method | Options |
+|--------|---------|
+| `ui:blur(x, y, w, h, opts)` | `radius`, `passes` |
+| `ui:rect(x, y, w, h, opts)` | `color` or `gradient`, `radius` |
+| `ui:border(x, y, w, h, opts)` | `width`, `radius`, `color` or `gradient` |
+| `ui:line(x1, y1, x2, y2, opts)` | `thickness`, `color` |
+| `ui:shader(name, x, y, w, h, opts)` | `radius`, `params = { p0, p1, p2, p3 }` |
+| `ui:text(str, x, y, opts)` | `max_w`, `color`, `shadow`, `shadow_color`, `scale` |
+| `ui:hit(id, x, y, w, h, opts)` | `drag`, `on_click`, `on_double_click` |
+
+Hit regions are tested in reverse registration order (last added has priority).
+`drag = true` starts interactive window move (`CursorMode.move`). `on_click`
+fires on press-and-release inside the same region; `on_double_click` fires on
+repeated clicks within 400 ms.
+
 ### `sand.animations`
 
 ```lua
@@ -555,9 +639,10 @@ end)
 ```
 
 Events: `window_open`, `window_close`, `window_focus`, `config_reload`.
-Window objects expose `app_id`, `title`, `id`, `win:close()`,
-`win:set_opacity(alpha)`, `win:set_floating(bool)` and
-`win:set_fullscreen(bool)`.
+Window objects expose `app_id`, `title`, `focused`, `floating`, `fullscreen`,
+`workspace`, `id`, `win:close()`, `win:set_opacity(alpha)`,
+`win:set_floating(bool)`, `win:set_fullscreen(bool)`,
+`win:toggle_floating()` and `win:toggle_fullscreen()`.
 
 Windows are automatically floated on their first map when they have a
 transient parent (X11 dialogs) or advertise identical non-zero min/max sizes
@@ -567,8 +652,8 @@ or the active output. `win:set_floating` can override this per window.
 Actions such as `sand.spawn`, `sand.workspace`, `sand.get_layout()`, and
 `sand.get_workspace()` are also available at the top level of `init.lua`;
 configuration globals (`sand.style`, `sand.animations`, `sand.layout`,
-`sand.focus_follows_mouse`, `sand.xwayland`, `sand.bind`, `sand.on`,
-`sand.register_layout`) may only be set while the file is loading. Calling them
+`sand.focus_follows_mouse`, `sand.xwayland`, `sand.decoration`, `sand.bind`,
+`sand.on`, `sand.register_layout`, `sand.register_shader`) may only be set while the file is loading. Calling them
 later raises a Lua error instead of corrupting the live configuration.
 
 ## wlr-layer-shell
@@ -779,11 +864,14 @@ src/xwayland.zig       xwayland-satellite lifecycle, display selection, DISPLAY 
 src/ipc.zig            Unix socket server, command parsing, JSON dispatch
 src/sandctl.zig        sandctl CLI
 src/layout/            Rect/WindowInfo types, master/dwindle, Lua layout dispatch
-src/config.zig         config model, style/color parsers, layout registry
+src/config.zig         config model, style/color parsers, layout & shader registry
+src/decoration.zig     programmable decoration model, draw commands, hit regions, cache
 src/script/            ScriptEngine abstraction, LuaJIT backend, hot-reload runtime
-src/render/            GLES2 renderer and shader sources
+src/render/            GLES2 renderer, shader sources, built-in 8x16 bitmap font
 src/protocols/         Wayland protocol extensions (display, shell, session lock, input)
 src/tests.zig          unit tests (config, layouts, animations, layer zones, IPC, protocols)
+examples/init.lua      default example configuration
+examples/aero7.lua     Windows 7 Aero Glass theme using Lua Decoration API & GLSL shader
 ```
 
 ## Shutdown

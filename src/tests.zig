@@ -5,7 +5,9 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const animation = @import("animation.zig");
 const config_mod = @import("config.zig");
+const decoration_mod = @import("decoration.zig");
 const engine_mod = @import("script/engine.zig");
+const font_mod = @import("render/font.zig");
 const gles2_mod = @import("render/gles2.zig");
 const ipc_mod = @import("ipc.zig");
 const layer_mod = @import("layer.zig");
@@ -58,8 +60,10 @@ const MockHost = struct {
     win_title: []const u8 = "sandwm-term",
     win_opacity: f32 = 1.0,
     win_closed: bool = false,
+    win_focused: bool = true,
     win_floating: bool = false,
     win_fullscreen: bool = false,
+    win_workspace: u32 = 1,
     toggle_fullscreen_calls: u32 = 0,
     runtime: ?*ConfigRuntime = null,
     spawn_once_calls: u32 = 0,
@@ -108,10 +112,16 @@ const MockHost = struct {
         .closeFocused = onCloseFocused,
         .getWindowAppId = onGetAppId,
         .getWindowTitle = onGetTitle,
+        .isWindowFocused = onIsWindowFocused,
+        .isWindowFloating = onIsWindowFloating,
+        .isWindowFullscreen = onIsWindowFullscreen,
+        .getWindowWorkspace = onGetWindowWorkspace,
         .closeWindow = onCloseWindow,
         .setWindowOpacity = onSetOpacity,
         .setWindowFloating = onSetWindowFloating,
         .setWindowFullscreen = onSetWindowFullscreen,
+        .toggleWindowFloating = onToggleWindowFloating,
+        .toggleWindowFullscreen = onToggleWindowFullscreen,
         .toggleFullscreen = onToggleFullscreen,
         .log = onLog,
         .setLayout = onSetLayout,
@@ -217,6 +227,27 @@ const MockHost = struct {
         return "";
     }
 
+    fn onIsWindowFocused(ctx: *anyopaque, window_id: u64) bool {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        return window_id == self.win_id and self.win_focused;
+    }
+
+    fn onIsWindowFloating(ctx: *anyopaque, window_id: u64) bool {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        return window_id == self.win_id and self.win_floating;
+    }
+
+    fn onIsWindowFullscreen(ctx: *anyopaque, window_id: u64) bool {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        return window_id == self.win_id and self.win_fullscreen;
+    }
+
+    fn onGetWindowWorkspace(ctx: *anyopaque, window_id: u64) u32 {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (window_id == self.win_id) return self.win_workspace;
+        return 0;
+    }
+
     fn onCloseWindow(ctx: *anyopaque, window_id: u64) void {
         const self: *MockHost = @ptrCast(@alignCast(ctx));
         if (window_id == self.win_id) self.win_closed = true;
@@ -235,6 +266,16 @@ const MockHost = struct {
     fn onSetWindowFullscreen(ctx: *anyopaque, window_id: u64, fullscreen: bool) void {
         const self: *MockHost = @ptrCast(@alignCast(ctx));
         if (window_id == self.win_id) self.win_fullscreen = fullscreen;
+    }
+
+    fn onToggleWindowFloating(ctx: *anyopaque, window_id: u64) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (window_id == self.win_id) self.win_floating = !self.win_floating;
+    }
+
+    fn onToggleWindowFullscreen(ctx: *anyopaque, window_id: u64) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (window_id == self.win_id) self.win_fullscreen = !self.win_fullscreen;
     }
 
     fn onToggleFullscreen(ctx: *anyopaque) void {
@@ -2393,4 +2434,213 @@ test "18f. sand.get_layout() and sand.get_workspace() read live host state" {
         .ok => |val| try std.testing.expectApproxEqAbs(@as(f64, 7.0), val.number, 0.0001),
         .err => |msg| std.debug.panic("unexpected eval error: {s}", .{msg}),
     }
+}
+
+// ============================================================================
+// Decoration API, named shaders, bitmap font, and Aero7 theme
+// ============================================================================
+
+test "19a. sand.register_shader, sand.decoration parsing, and examples/aero7.lua" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    // Default and examples/init.lua keep decoration disabled.
+    try std.testing.expect(!rt.config.decoration.enabled);
+    try rt.loadFile("examples/init.lua");
+    try std.testing.expect(!rt.config.decoration.enabled);
+
+    // Fixed insets & register_shader & sand.setup support.
+    try rt.loadString(
+        \\sand.register_shader("glow", "precision mediump float; void main() { gl_FragColor = vec4(1.0); }")
+        \\sand.setup({
+        \\  decoration = {
+        \\    enabled = true,
+        \\    insets = { top = 24, right = 4, bottom = 4, left = 4 },
+        \\    draw = function(win, ui)
+        \\      ui:shader("glow", 0, 0, ui.w, ui.h, { radius = 6, params = { 1, 2, 3, 4 } })
+        \\    end,
+        \\  },
+        \\})
+    , "deco_fixed");
+    try std.testing.expect(rt.config.decoration.enabled);
+    try std.testing.expect(rt.config.findShader("glow") != null);
+    try std.testing.expectEqual(
+        config_mod.Insets{ .top = 24, .right = 4, .bottom = 4, .left = 4 },
+        rt.config.decoration.insets.fixed,
+    );
+
+    // Invalid shader name rolls back cleanly.
+    try std.testing.expectError(
+        error.ConfigLoadFailed,
+        rt.loadString("sand.register_shader('', 'void main(){}')", "bad_shader"),
+    );
+    try std.testing.expect(rt.config.findShader("glow") != null);
+
+    // Load examples/aero7.lua and verify its configuration.
+    try rt.loadFile("examples/aero7.lua");
+    try std.testing.expect(rt.config.decoration.enabled);
+    try std.testing.expect(rt.config.findShader("aero_glass") != null);
+    try std.testing.expectEqualStrings("dwindle", rt.config.layout.default_layout);
+    try std.testing.expect(rt.shouldFocusFollowMouse("dwindle", 1, .{}));
+    try std.testing.expect(!rt.shouldFocusFollowMouse("master", 1, .{}));
+}
+
+test "19b. decoration insets evaluation: normal vs fullscreen vs error fallback" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadFile("examples/aero7.lua");
+
+    var state = decoration_mod.DecorationState{};
+    defer state.deinit(std.testing.allocator, rt.engine, rt.config_gen);
+
+    const normal_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    try std.testing.expectEqual(
+        config_mod.Insets{ .top = 30, .right = 6, .bottom = 6, .left = 6 },
+        normal_insets,
+    );
+
+    // Fullscreen disables decoration insets automatically.
+    const fs_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, true);
+    try std.testing.expectEqual(config_mod.Insets{}, fs_insets);
+
+    // Lua errors in insets() log an error and fall back safely to zero insets.
+    try rt.loadString(
+        \\sand.decoration = {
+        \\  enabled = true,
+        \\  insets = function(win) error("insets boom") end,
+        \\}
+    , "insets_err");
+    host.last_error_log_len = 0;
+    const err_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    try std.testing.expectEqual(config_mod.Insets{}, err_insets);
+    try std.testing.expect(host.last_error_log_len > 0);
+}
+
+test "19c. decoration draw() DrawCmd/HitRegion, cache hit, hover diff, on_click, and error safety" {
+    var host = MockHost{
+        .win_id = 42,
+        .win_app_id = "odango",
+        .win_title = "Terminal",
+        .win_focused = true,
+        .win_floating = false,
+        .win_fullscreen = false,
+        .win_workspace = 2,
+    };
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadFile("examples/aero7.lua");
+
+    var state = decoration_mod.DecorationState{};
+    defer state.deinit(std.testing.allocator, rt.engine, rt.config_gen);
+
+    // First evaluation populates cmds & hits.
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, 800, 600);
+    try std.testing.expectEqual(@as(u64, 1), state.eval_count);
+    try std.testing.expect(state.cmds.items.len > 5);
+    try std.testing.expect(state.hits.items.len >= 4);
+    try std.testing.expect(state.hasBlurCmd() != null);
+
+    var saw_shader = false;
+    var saw_text = false;
+    var saw_border = false;
+    var saw_line = false;
+    var saw_rect = false;
+    for (state.cmds.items) |cmd| {
+        switch (cmd) {
+            .shader => |s| if (std.mem.eql(u8, s.name, "aero_glass")) {
+                saw_shader = true;
+            },
+            .text => |t| if (std.mem.eql(u8, t.text, "Terminal")) {
+                saw_text = true;
+                try std.testing.expect(t.shadow);
+            },
+            .border => saw_border = true,
+            .line => saw_line = true,
+            .rect => saw_rect = true,
+            .blur => {},
+        }
+    }
+    try std.testing.expect(saw_shader and saw_text and saw_border and saw_line and saw_rect);
+
+    // Repeated frame with identical cache key MUST NOT call Lua again.
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, 800, 600);
+    try std.testing.expectEqual(@as(u64, 1), state.eval_count);
+
+    // Reverse-order hit testing: close button wins over overlapping titlebar.
+    const close_x: f32 = 800.0 - 8.0 - 20.0;
+    const close_hit = state.hitTest(close_x, 12.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("btn_close", close_hit.id);
+    const title_hit = state.hitTest(40.0, 12.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("titlebar", title_hit.id);
+    try std.testing.expect(title_hit.drag);
+
+    // Hover state change invalidates cache and changes draw commands.
+    const cmd_count_unhovered = state.cmds.items.len;
+    try std.testing.expect(state.setHovered(std.testing.allocator, "btn_close"));
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, 800, 600);
+    try std.testing.expectEqual(@as(u64, 2), state.eval_count);
+    // Hovering btn_close adds the outer red glow rect in aero7.lua.
+    try std.testing.expect(state.cmds.items.len > cmd_count_unhovered);
+
+    // Trigger on_click for float toggle, fullscreen toggle, and close.
+    const float_hit = state.hitTest(close_x - 30.0 - 30.0, 12.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("btn_float", float_hit.id);
+    rt.callDecorationCallback(float_hit.on_click.?);
+    try std.testing.expect(host.win_floating);
+
+    const max_hit = state.hitTest(close_x - 30.0, 12.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("btn_max", max_hit.id);
+    rt.callDecorationCallback(max_hit.on_click.?);
+    try std.testing.expect(host.win_fullscreen);
+
+    const close_hit_after = state.hitTest(close_x, 12.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("btn_close", close_hit_after.id);
+    rt.callDecorationCallback(close_hit_after.on_click.?);
+    try std.testing.expect(host.win_closed);
+
+    // Partial draw error must clean up cmds/hits/callbacks without leaking or crashing.
+    try rt.loadString(
+        \\sand.decoration = {
+        \\  enabled = true,
+        \\  insets = { top = 20, right = 0, bottom = 0, left = 0 },
+        \\  draw = function(win, ui)
+        \\    ui:rect(0, 0, ui.w, 20, { color = "#112233ff" })
+        \\    ui:text("partial", 8, 2, {})
+        \\    ui:hit("b", 0, 0, 10, 10, { on_click = function() win:set_opacity(0.5) end })
+        \\    error("draw exploded")
+        \\  end,
+        \\}
+    , "draw_err");
+    host.last_error_log_len = 0;
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, 500, 400);
+    try std.testing.expectEqual(@as(usize, 0), state.cmds.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.hits.items.len);
+    try std.testing.expect(host.last_error_log_len > 0);
+}
+
+test "19d. built-in 8x16 bitmap font atlas and UTF-8 AsciiIter" {
+    const atlas = font_mod.buildAtlasRgba();
+    try std.testing.expectEqual(@as(usize, font_mod.atlas_w * font_mod.atlas_h * 4), atlas.len);
+
+    // Space glyph is completely transparent; 'A' has lit pixels.
+    const uv_space = font_mod.glyphUv(' ');
+    try std.testing.expectEqual(@as(f32, 0.0), uv_space.u0);
+    try std.testing.expectEqual(@as(f32, 0.0), uv_space.v0);
+
+    var lit_a: usize = 0;
+    for (font_mod.font_8x16['A' - font_mod.first_char]) |row| {
+        lit_a += @popCount(row);
+    }
+    try std.testing.expect(lit_a > 10);
+
+    var it = font_mod.AsciiIter{ .bytes = "Hi\xe2\x98\x83!" };
+    try std.testing.expectEqual(@as(?u8, 'H'), it.next());
+    try std.testing.expectEqual(@as(?u8, 'i'), it.next());
+    try std.testing.expectEqual(@as(?u8, '?'), it.next());
+    try std.testing.expectEqual(@as(?u8, '!'), it.next());
+    try std.testing.expectEqual(@as(?u8, null), it.next());
 }

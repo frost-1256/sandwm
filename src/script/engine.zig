@@ -6,8 +6,12 @@
 
 const std = @import("std");
 const config_mod = @import("../config.zig");
+const decoration_mod = @import("../decoration.zig");
 const layout_types = @import("../layout/types.zig");
 const Config = config_mod.Config;
+const Insets = config_mod.Insets;
+const DrawCmd = decoration_mod.DrawCmd;
+const HitRegion = decoration_mod.HitRegion;
 const Rect = layout_types.Rect;
 const WindowInfo = layout_types.WindowInfo;
 const LayoutOptions = layout_types.Options;
@@ -101,10 +105,16 @@ pub const HostApi = struct {
         closeFocused: *const fn (ctx: *anyopaque) void,
         getWindowAppId: *const fn (ctx: *anyopaque, window_id: u64) []const u8,
         getWindowTitle: *const fn (ctx: *anyopaque, window_id: u64) []const u8,
+        isWindowFocused: *const fn (ctx: *anyopaque, window_id: u64) bool,
+        isWindowFloating: *const fn (ctx: *anyopaque, window_id: u64) bool,
+        isWindowFullscreen: *const fn (ctx: *anyopaque, window_id: u64) bool,
+        getWindowWorkspace: *const fn (ctx: *anyopaque, window_id: u64) u32,
         closeWindow: *const fn (ctx: *anyopaque, window_id: u64) void,
         setWindowOpacity: *const fn (ctx: *anyopaque, window_id: u64, alpha: f32) void,
         setWindowFloating: *const fn (ctx: *anyopaque, window_id: u64, floating: bool) void,
         setWindowFullscreen: *const fn (ctx: *anyopaque, window_id: u64, fullscreen: bool) void,
+        toggleWindowFloating: *const fn (ctx: *anyopaque, window_id: u64) void,
+        toggleWindowFullscreen: *const fn (ctx: *anyopaque, window_id: u64) void,
         toggleFullscreen: *const fn (ctx: *anyopaque) void,
         log: *const fn (ctx: *anyopaque, level: LogLevel, msg: []const u8) void,
 
@@ -171,6 +181,22 @@ pub const HostApi = struct {
         return self.vtable.getWindowTitle(self.ctx, window_id);
     }
 
+    pub fn isWindowFocused(self: HostApi, window_id: u64) bool {
+        return self.vtable.isWindowFocused(self.ctx, window_id);
+    }
+
+    pub fn isWindowFloating(self: HostApi, window_id: u64) bool {
+        return self.vtable.isWindowFloating(self.ctx, window_id);
+    }
+
+    pub fn isWindowFullscreen(self: HostApi, window_id: u64) bool {
+        return self.vtable.isWindowFullscreen(self.ctx, window_id);
+    }
+
+    pub fn getWindowWorkspace(self: HostApi, window_id: u64) u32 {
+        return self.vtable.getWindowWorkspace(self.ctx, window_id);
+    }
+
     pub fn closeWindow(self: HostApi, window_id: u64) void {
         self.vtable.closeWindow(self.ctx, window_id);
     }
@@ -185,6 +211,14 @@ pub const HostApi = struct {
 
     pub fn setWindowFullscreen(self: HostApi, window_id: u64, fullscreen: bool) void {
         self.vtable.setWindowFullscreen(self.ctx, window_id, fullscreen);
+    }
+
+    pub fn toggleWindowFloating(self: HostApi, window_id: u64) void {
+        self.vtable.toggleWindowFloating(self.ctx, window_id);
+    }
+
+    pub fn toggleWindowFullscreen(self: HostApi, window_id: u64) void {
+        self.vtable.toggleWindowFullscreen(self.ctx, window_id);
     }
 
     pub fn toggleFullscreen(self: HostApi) void {
@@ -287,6 +321,24 @@ pub const ScriptEngine = struct {
             gpa: std.mem.Allocator,
             source: []const u8,
         ) ScriptError!EvalResult,
+        unrefCallback: *const fn (ptr: *anyopaque, ref: CallbackRef) void,
+        callDecorationInsets: *const fn (
+            ptr: *anyopaque,
+            ref: CallbackRef,
+            window_id: u64,
+        ) ScriptError!Insets,
+        callDecorationDraw: *const fn (
+            ptr: *anyopaque,
+            ref: CallbackRef,
+            window_id: u64,
+            w: i32,
+            h: i32,
+            insets: Insets,
+            hovered: ?[]const u8,
+            pressed: ?[]const u8,
+            cmds: *std.ArrayListUnmanaged(DrawCmd),
+            hits: *std.ArrayListUnmanaged(HitRegion),
+        ) ScriptError!void,
     };
 
     pub const Factory = *const fn (gpa: std.mem.Allocator, host: HostApi) anyerror!ScriptEngine;
@@ -359,5 +411,43 @@ pub const ScriptEngine = struct {
         source: []const u8,
     ) ScriptError!EvalResult {
         return self.vtable.eval(self.ptr, gpa, source);
+    }
+
+    pub fn unrefCallback(self: ScriptEngine, ref: CallbackRef) void {
+        self.vtable.unrefCallback(self.ptr, ref);
+    }
+
+    pub fn callDecorationInsets(
+        self: ScriptEngine,
+        ref: CallbackRef,
+        window_id: u64,
+    ) ScriptError!Insets {
+        return self.vtable.callDecorationInsets(self.ptr, ref, window_id);
+    }
+
+    pub fn callDecorationDraw(
+        self: ScriptEngine,
+        ref: CallbackRef,
+        window_id: u64,
+        w: i32,
+        h: i32,
+        insets: Insets,
+        hovered: ?[]const u8,
+        pressed: ?[]const u8,
+        cmds: *std.ArrayListUnmanaged(DrawCmd),
+        hits: *std.ArrayListUnmanaged(HitRegion),
+    ) ScriptError!void {
+        return self.vtable.callDecorationDraw(
+            self.ptr,
+            ref,
+            window_id,
+            w,
+            h,
+            insets,
+            hovered,
+            pressed,
+            cmds,
+            hits,
+        );
     }
 };

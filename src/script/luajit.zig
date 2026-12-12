@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const config_mod = @import("../config.zig");
+const decoration_mod = @import("../decoration.zig");
 const engine_mod = @import("engine.zig");
 const layout_types = @import("../layout/types.zig");
 const workspace_mod = @import("../workspace.zig");
@@ -12,7 +13,10 @@ const xwayland_mod = @import("../xwayland.zig");
 const Config = config_mod.Config;
 const Color = config_mod.Color;
 const BorderColor = config_mod.BorderColor;
+const Insets = config_mod.Insets;
 const BuiltinEasing = config_mod.BuiltinEasing;
+const DrawCmd = decoration_mod.DrawCmd;
+const HitRegion = decoration_mod.HitRegion;
 const CallbackRef = engine_mod.CallbackRef;
 const EvalResult = engine_mod.EvalResult;
 const EvalValue = engine_mod.EvalValue;
@@ -33,11 +37,29 @@ const lua = @cImport({
 });
 
 const WINDOW_METATABLE: [:0]const u8 = "sandwm.Window";
+const UI_METATABLE: [:0]const u8 = "sandwm.DecorationUI";
 
 var engine_registry_key: u8 = 0;
 
 const WinUserdata = extern struct {
     id: u64,
+};
+
+const DrawBuilder = struct {
+    gpa: std.mem.Allocator,
+    L: *lua.lua_State,
+    cmds: *std.ArrayListUnmanaged(DrawCmd),
+    hits: *std.ArrayListUnmanaged(HitRegion),
+    hovered: ?[]const u8,
+    pressed: ?[]const u8,
+    active: bool = true,
+};
+
+const UiUserdata = struct {
+    builder: ?*DrawBuilder,
+    w: i32,
+    h: i32,
+    insets: Insets,
 };
 
 pub const LuaJitEngine = struct {
@@ -76,6 +98,7 @@ pub const LuaJitEngine = struct {
         lua.lua_settable(L, lua.LUA_REGISTRYINDEX);
 
         self.initWindowMetatable();
+        self.initUiMetatable();
         self.initSandGlobal();
 
         return self;
@@ -103,6 +126,9 @@ pub const LuaJitEngine = struct {
         .callFocusPolicy = vtCallFocusPolicy,
         .callLayout = vtCallLayout,
         .eval = vtEval,
+        .unrefCallback = vtUnrefCallback,
+        .callDecorationInsets = vtCallDecorationInsets,
+        .callDecorationDraw = vtCallDecorationDraw,
     };
 
     fn vtDeinit(ptr: *anyopaque) void {
@@ -172,6 +198,36 @@ pub const LuaJitEngine = struct {
     fn vtEval(ptr: *anyopaque, gpa: std.mem.Allocator, source: []const u8) ScriptError!EvalResult {
         const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
         return self.eval(gpa, source);
+    }
+
+    fn vtUnrefCallback(ptr: *anyopaque, ref: CallbackRef) void {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        lua.luaL_unref(self.L, lua.LUA_REGISTRYINDEX, ref.id);
+    }
+
+    fn vtCallDecorationInsets(
+        ptr: *anyopaque,
+        ref: CallbackRef,
+        window_id: u64,
+    ) ScriptError!Insets {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.callDecorationInsets(ref, window_id);
+    }
+
+    fn vtCallDecorationDraw(
+        ptr: *anyopaque,
+        ref: CallbackRef,
+        window_id: u64,
+        w: i32,
+        h: i32,
+        insets: Insets,
+        hovered: ?[]const u8,
+        pressed: ?[]const u8,
+        cmds: *std.ArrayListUnmanaged(DrawCmd),
+        hits: *std.ArrayListUnmanaged(HitRegion),
+    ) ScriptError!void {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.callDecorationDraw(ref, window_id, w, h, insets, hovered, pressed, cmds, hits);
     }
 
     pub fn loadFile(
@@ -443,6 +499,131 @@ pub const LuaJitEngine = struct {
         return .{ .ok = try dupEvalValue(L, gpa, errfunc_idx + 1) };
     }
 
+    pub fn callDecorationInsets(
+        self: *LuaJitEngine,
+        ref: CallbackRef,
+        window_id: u64,
+    ) ScriptError!Insets {
+        const L = self.L;
+        const errfunc_idx = pushTracebackHandler(L);
+        lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, ref.id);
+        if (lua.lua_type(L, -1) != lua.LUA_TFUNCTION) {
+            luaPop(L, 2);
+            self.host.log(.err, "sandwm: decoration.insets callback is not a function");
+            return error.ScriptExecutionFailed;
+        }
+
+        pushWindowUserdata(L, window_id);
+        if (lua.lua_pcall(L, 1, 1, errfunc_idx) != 0) {
+            var buf: [512]u8 = undefined;
+            const msg = popLuaError(L, &buf);
+            luaPop(L, 1); // traceback handler
+            self.host.log(.err, msg);
+            return error.ScriptExecutionFailed;
+        }
+
+        if (lua.lua_type(L, -1) != lua.LUA_TTABLE) {
+            lua.lua_remove(L, errfunc_idx);
+            luaPop(L, 1);
+            self.host.log(.err, "sandwm: decoration.insets must return a table");
+            return error.InvalidReturnValue;
+        }
+
+        const tbl_idx = lua.lua_gettop(L);
+        const top = readOptionalNonNegInset(L, tbl_idx, "top") orelse {
+            lua.lua_remove(L, errfunc_idx);
+            luaPop(L, 1);
+            self.host.log(.err, "sandwm: decoration.insets.top must be a non-negative integer");
+            return error.InvalidReturnValue;
+        };
+        const right = readOptionalNonNegInset(L, tbl_idx, "right") orelse {
+            lua.lua_remove(L, errfunc_idx);
+            luaPop(L, 1);
+            self.host.log(.err, "sandwm: decoration.insets.right must be a non-negative integer");
+            return error.InvalidReturnValue;
+        };
+        const bottom = readOptionalNonNegInset(L, tbl_idx, "bottom") orelse {
+            lua.lua_remove(L, errfunc_idx);
+            luaPop(L, 1);
+            self.host.log(.err, "sandwm: decoration.insets.bottom must be a non-negative integer");
+            return error.InvalidReturnValue;
+        };
+        const left = readOptionalNonNegInset(L, tbl_idx, "left") orelse {
+            lua.lua_remove(L, errfunc_idx);
+            luaPop(L, 1);
+            self.host.log(.err, "sandwm: decoration.insets.left must be a non-negative integer");
+            return error.InvalidReturnValue;
+        };
+
+        lua.lua_remove(L, errfunc_idx);
+        luaPop(L, 1);
+        return .{ .top = top, .right = right, .bottom = bottom, .left = left };
+    }
+
+    pub fn callDecorationDraw(
+        self: *LuaJitEngine,
+        ref: CallbackRef,
+        window_id: u64,
+        w: i32,
+        h: i32,
+        insets: Insets,
+        hovered: ?[]const u8,
+        pressed: ?[]const u8,
+        cmds: *std.ArrayListUnmanaged(DrawCmd),
+        hits: *std.ArrayListUnmanaged(HitRegion),
+    ) ScriptError!void {
+        const L = self.L;
+        const errfunc_idx = pushTracebackHandler(L);
+        lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, ref.id);
+        if (lua.lua_type(L, -1) != lua.LUA_TFUNCTION) {
+            luaPop(L, 2);
+            self.host.log(.err, "sandwm: decoration.draw callback is not a function");
+            return error.ScriptExecutionFailed;
+        }
+
+        var local_cmds: std.ArrayListUnmanaged(DrawCmd) = .{};
+        var local_hits: std.ArrayListUnmanaged(HitRegion) = .{};
+        var builder = DrawBuilder{
+            .gpa = self.gpa,
+            .L = L,
+            .cmds = &local_cmds,
+            .hits = &local_hits,
+            .hovered = hovered,
+            .pressed = pressed,
+            .active = true,
+        };
+
+        pushWindowUserdata(L, window_id);
+        const ui_ud = pushUiUserdata(L, &builder, w, h, insets);
+
+        if (lua.lua_pcall(L, 2, 0, errfunc_idx) != 0) {
+            builder.active = false;
+            ui_ud.builder = null;
+            var buf: [512]u8 = undefined;
+            const msg = popLuaError(L, &buf);
+            luaPop(L, 1); // traceback handler
+            self.host.log(.err, msg);
+            decoration_mod.freeCmdsAndHitsSlice(self.gpa, &local_cmds, &local_hits, self.interface());
+            return error.ScriptExecutionFailed;
+        }
+
+        builder.active = false;
+        ui_ud.builder = null;
+        luaPop(L, 1); // traceback handler
+
+        cmds.appendSlice(self.gpa, local_cmds.items) catch {
+            decoration_mod.freeCmdsAndHitsSlice(self.gpa, &local_cmds, &local_hits, self.interface());
+            return error.OutOfMemory;
+        };
+        hits.appendSlice(self.gpa, local_hits.items) catch {
+            cmds.items.len -= local_cmds.items.len;
+            decoration_mod.freeCmdsAndHitsSlice(self.gpa, &local_cmds, &local_hits, self.interface());
+            return error.OutOfMemory;
+        };
+        local_cmds.deinit(self.gpa);
+        local_hits.deinit(self.gpa);
+    }
+
     fn prependPackagePath(self: *LuaJitEngine, dir: []const u8) void {
         const L = self.L;
         lua.lua_getfield(L, lua.LUA_GLOBALSINDEX, "package");
@@ -476,6 +657,14 @@ pub const LuaJitEngine = struct {
         luaPop(L, 1);
     }
 
+    fn initUiMetatable(self: *LuaJitEngine) void {
+        const L = self.L;
+        _ = lua.luaL_newmetatable(L, UI_METATABLE.ptr);
+        lua.lua_pushcclosure(L, luaUiIndex, 0);
+        lua.lua_setfield(L, -2, "__index");
+        luaPop(L, 1);
+    }
+
     fn initSandGlobal(self: *LuaJitEngine) void {
         const L = self.L;
 
@@ -499,6 +688,7 @@ pub const LuaJitEngine = struct {
         registerFn(L, "bind", luaSandBind);
         registerFn(L, "on", luaSandOn);
         registerFn(L, "register_layout", luaSandRegisterLayout);
+        registerFn(L, "register_shader", luaSandRegisterShader);
         registerFn(L, "setup", luaSandSetup);
         registerFn(L, "quit", luaSandQuit);
         registerFn(L, "reload", luaSandReload);
@@ -874,6 +1064,11 @@ fn luaSandNewIndex(L: ?*lua.lua_State) callconv(.c) c_int {
         applyFocusFollowsMouse(state, cfg, 3);
         return 0;
     }
+    if (std.mem.eql(u8, key, "decoration")) {
+        const cfg = requireLoadConfig(state, engine);
+        applyDecorationConfig(state, cfg, 3);
+        return 0;
+    }
 
     lua.lua_rawset(state, 1);
     return 0;
@@ -962,6 +1157,12 @@ fn luaSandSetup(L: ?*lua.lua_State) callconv(.c) c_int {
     }
     luaPop(state, 1);
 
+    lua.lua_getfield(state, 1, "decoration");
+    if (lua.lua_type(state, -1) != lua.LUA_TNIL) {
+        applyDecorationConfig(state, cfg, lua.lua_gettop(state));
+    }
+    luaPop(state, 1);
+
     return 0;
 }
 
@@ -1010,6 +1211,104 @@ fn applyFocusFollowsMouse(L: *lua.lua_State, cfg: *Config, idx: c_int) void {
             _ = raiseLuaError(L, "sand.focus_follows_mouse must be a boolean, function, or nil", .{});
         },
     }
+}
+
+fn readOptionalNonNegInset(L: *lua.lua_State, table_idx: c_int, key: [:0]const u8) ?i32 {
+    lua.lua_getfield(L, table_idx, key.ptr);
+    defer luaPop(L, 1);
+    const t = lua.lua_type(L, -1);
+    if (t == lua.LUA_TNIL) return 0;
+    if (t != lua.LUA_TNUMBER) return null;
+    const v = lua.lua_tonumber(L, -1);
+    if (std.math.isNan(v) or std.math.isInf(v) or v < 0.0 or v > 10000.0) return null;
+    return @intFromFloat(@round(v));
+}
+
+fn applyDecorationConfig(L: *lua.lua_State, cfg: *Config, idx: c_int) void {
+    const kind = lua.lua_type(L, idx);
+    if (kind == lua.LUA_TNIL or (kind == lua.LUA_TBOOLEAN and lua.lua_toboolean(L, idx) == 0)) {
+        if (cfg.decoration.insets == .callback) {
+            lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cfg.decoration.insets.callback.id);
+        }
+        if (cfg.decoration.draw) |ref| {
+            lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, ref.id);
+        }
+        cfg.decoration = .{};
+        return;
+    }
+    if (kind != lua.LUA_TTABLE) {
+        _ = raiseLuaError(L, "sand.decoration must be a table, false, or nil", .{});
+        return;
+    }
+
+    const abs_idx = toAbsIndex(L, idx);
+
+    lua.lua_getfield(L, abs_idx, "enabled");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.decoration.enabled = readBool(L, -1, "decoration.enabled");
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "insets");
+    switch (lua.lua_type(L, -1)) {
+        lua.LUA_TNIL => {},
+        lua.LUA_TTABLE => {
+            const tbl_idx = lua.lua_gettop(L);
+            const top = readInsetsTableField(L, tbl_idx, "top");
+            const right = readInsetsTableField(L, tbl_idx, "right");
+            const bottom = readInsetsTableField(L, tbl_idx, "bottom");
+            const left = readInsetsTableField(L, tbl_idx, "left");
+            if (cfg.decoration.insets == .callback) {
+                lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cfg.decoration.insets.callback.id);
+            }
+            cfg.decoration.insets = .{ .fixed = .{
+                .top = top,
+                .right = right,
+                .bottom = bottom,
+                .left = left,
+            } };
+        },
+        lua.LUA_TFUNCTION => {
+            const ref_id = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+            if (cfg.decoration.insets == .callback) {
+                lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cfg.decoration.insets.callback.id);
+            }
+            cfg.decoration.insets = .{ .callback = .{ .id = ref_id } };
+            lua.lua_pushnil(L); // compensate pop below
+        },
+        else => {
+            luaPop(L, 1);
+            _ = raiseLuaError(L, "decoration.insets must be a table or function", .{});
+            return;
+        },
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "draw");
+    switch (lua.lua_type(L, -1)) {
+        lua.LUA_TNIL => {},
+        lua.LUA_TFUNCTION => {
+            const ref_id = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+            if (cfg.decoration.draw) |old_ref| {
+                lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, old_ref.id);
+            }
+            cfg.decoration.draw = .{ .id = ref_id };
+            lua.lua_pushnil(L); // compensate pop below
+        },
+        else => {
+            luaPop(L, 1);
+            _ = raiseLuaError(L, "decoration.draw must be a function", .{});
+            return;
+        },
+    }
+    luaPop(L, 1);
+}
+
+fn readInsetsTableField(L: *lua.lua_State, table_idx: c_int, key: [:0]const u8) i32 {
+    lua.lua_getfield(L, table_idx, key.ptr);
+    defer luaPop(L, 1);
+    if (lua.lua_type(L, -1) == lua.LUA_TNIL) return 0;
+    return readNonNegInt(L, -1, key);
 }
 
 /// Parses `sand.xwayland = true` / `false` / `{ enabled, binary, display }`.
@@ -1514,6 +1813,27 @@ fn luaSandRegisterLayout(L: ?*lua.lua_State) callconv(.c) c_int {
     return 0;
 }
 
+fn luaSandRegisterShader(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const cfg = requireLoadConfig(state, engine);
+
+    const name = luaToSlice(state, 1) orelse {
+        return raiseLuaError(state, "sand.register_shader arg #1 (name) must be a string", .{});
+    };
+    if (name.len == 0) {
+        return raiseLuaError(state, "sand.register_shader name cannot be empty", .{});
+    }
+    const source = luaToSlice(state, 2) orelse {
+        return raiseLuaError(state, "sand.register_shader arg #2 (glsl_src) must be a string", .{});
+    };
+
+    cfg.registerShader(name, source) catch {
+        return raiseLuaError(state, "out of memory registering shader", .{});
+    };
+    return 0;
+}
+
 // ============================================================================
 // Built-in Actions & Window Userdata
 // ============================================================================
@@ -1778,6 +2098,22 @@ fn luaWindowIndex(L: ?*lua.lua_State) callconv(.c) c_int {
         luaPushSlice(state, engine.host.getWindowTitle(ud.id));
         return 1;
     }
+    if (std.mem.eql(u8, key, "focused")) {
+        lua.lua_pushboolean(state, @intFromBool(engine.host.isWindowFocused(ud.id)));
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "floating")) {
+        lua.lua_pushboolean(state, @intFromBool(engine.host.isWindowFloating(ud.id)));
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "fullscreen")) {
+        lua.lua_pushboolean(state, @intFromBool(engine.host.isWindowFullscreen(ud.id)));
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "workspace")) {
+        lua.lua_pushinteger(state, @intCast(engine.host.getWindowWorkspace(ud.id)));
+        return 1;
+    }
     if (std.mem.eql(u8, key, "id")) {
         lua.lua_pushnumber(state, @floatFromInt(ud.id));
         return 1;
@@ -1796,6 +2132,14 @@ fn luaWindowIndex(L: ?*lua.lua_State) callconv(.c) c_int {
     }
     if (std.mem.eql(u8, key, "set_fullscreen")) {
         lua.lua_pushcclosure(state, luaWindowSetFullscreen, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "toggle_floating")) {
+        lua.lua_pushcclosure(state, luaWindowToggleFloating, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "toggle_fullscreen")) {
+        lua.lua_pushcclosure(state, luaWindowToggleFullscreen, 0);
         return 1;
     }
 
@@ -1846,5 +2190,446 @@ fn luaWindowSetFullscreen(L: ?*lua.lua_State) callconv(.c) c_int {
         return raiseLuaError(state, "win:set_fullscreen expects a boolean", .{});
     }
     engine.host.setWindowFullscreen(ud.id, lua.lua_toboolean(state, 2) != 0);
+    return 0;
+}
+
+fn luaWindowToggleFloating(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    engine.host.toggleWindowFloating(ud.id);
+    return 0;
+}
+
+fn luaWindowToggleFullscreen(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    engine.host.toggleWindowFullscreen(ud.id);
+    return 0;
+}
+
+// ============================================================================
+// Decoration UI Userdata & Draw Commands
+// ============================================================================
+
+fn pushUiUserdata(
+    L: *lua.lua_State,
+    builder: *DrawBuilder,
+    w: i32,
+    h: i32,
+    insets: Insets,
+) *UiUserdata {
+    const raw = lua.lua_newuserdata(L, @sizeOf(UiUserdata));
+    const ud: *UiUserdata = @ptrCast(@alignCast(raw.?));
+    ud.* = .{
+        .builder = builder,
+        .w = w,
+        .h = h,
+        .insets = insets,
+    };
+    lua.lua_getfield(L, lua.LUA_REGISTRYINDEX, UI_METATABLE.ptr);
+    _ = lua.lua_setmetatable(L, -2);
+    return ud;
+}
+
+fn checkActiveUi(L: *lua.lua_State, idx: c_int) struct { ud: *UiUserdata, builder: *DrawBuilder } {
+    const raw = lua.luaL_checkudata(L, idx, UI_METATABLE.ptr);
+    const ud: *UiUserdata = @ptrCast(@alignCast(raw.?));
+    const builder = ud.builder orelse {
+        _ = raiseLuaError(L, "decoration ui object is only valid during draw()", .{});
+        unreachable;
+    };
+    if (!builder.active) {
+        _ = raiseLuaError(L, "decoration ui object is only valid during draw()", .{});
+        unreachable;
+    }
+    return .{ .ud = ud, .builder = builder };
+}
+
+fn luaUiIndex(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const ctx = checkActiveUi(state, 1);
+    const key = luaToSlice(state, 2) orelse {
+        lua.lua_pushnil(state);
+        return 1;
+    };
+
+    if (std.mem.eql(u8, key, "w")) {
+        lua.lua_pushinteger(state, ctx.ud.w);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "h")) {
+        lua.lua_pushinteger(state, ctx.ud.h);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "insets")) {
+        lua.lua_createtable(state, 0, 4);
+        pushIntField(state, "top", ctx.ud.insets.top);
+        pushIntField(state, "right", ctx.ud.insets.right);
+        pushIntField(state, "bottom", ctx.ud.insets.bottom);
+        pushIntField(state, "left", ctx.ud.insets.left);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "hovered")) {
+        if (ctx.builder.hovered) |h| {
+            luaPushSlice(state, h);
+        } else {
+            lua.lua_pushnil(state);
+        }
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "pressed")) {
+        if (ctx.builder.pressed) |p| {
+            luaPushSlice(state, p);
+        } else {
+            lua.lua_pushnil(state);
+        }
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "blur")) {
+        lua.lua_pushcclosure(state, luaUiBlur, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "rect")) {
+        lua.lua_pushcclosure(state, luaUiRect, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "border")) {
+        lua.lua_pushcclosure(state, luaUiBorder, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "line")) {
+        lua.lua_pushcclosure(state, luaUiLine, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "shader")) {
+        lua.lua_pushcclosure(state, luaUiShader, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "text")) {
+        lua.lua_pushcclosure(state, luaUiText, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "hit")) {
+        lua.lua_pushcclosure(state, luaUiHit, 0);
+        return 1;
+    }
+
+    lua.lua_pushnil(state);
+    return 1;
+}
+
+fn optOptsTable(L: *lua.lua_State, idx: c_int, method_name: []const u8) ?c_int {
+    const top = lua.lua_gettop(L);
+    if (idx > top) return null;
+    const t = lua.lua_type(L, idx);
+    if (t == lua.LUA_TNIL) return null;
+    if (t != lua.LUA_TTABLE) {
+        _ = raiseLuaError(L, "{s} opts must be a table", .{method_name});
+        unreachable;
+    }
+    return idx;
+}
+
+fn readOptNonNegFloat(L: *lua.lua_State, tbl: ?c_int, key: [:0]const u8, default: f32) f32 {
+    const t = tbl orelse return default;
+    lua.lua_getfield(L, t, key.ptr);
+    defer luaPop(L, 1);
+    if (lua.lua_type(L, -1) == lua.LUA_TNIL) return default;
+    return readNonNegFloat(L, -1, key);
+}
+
+fn readOptBool(L: *lua.lua_State, tbl: ?c_int, key: [:0]const u8, default: bool) bool {
+    const t = tbl orelse return default;
+    lua.lua_getfield(L, t, key.ptr);
+    defer luaPop(L, 1);
+    if (lua.lua_type(L, -1) == lua.LUA_TNIL) return default;
+    return readBool(L, -1, key);
+}
+
+fn readOptColor(L: *lua.lua_State, tbl: ?c_int, key: [:0]const u8, default: Color) Color {
+    const t = tbl orelse return default;
+    lua.lua_getfield(L, t, key.ptr);
+    defer luaPop(L, 1);
+    if (lua.lua_type(L, -1) == lua.LUA_TNIL) return default;
+    return readColor(L, -1, key);
+}
+
+fn readOptFill(L: *lua.lua_State, tbl: ?c_int, default: BorderColor) BorderColor {
+    const t = tbl orelse return default;
+    lua.lua_getfield(L, t, "gradient");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        const res = readBorderColor(L, -1, "gradient");
+        luaPop(L, 1);
+        return res;
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, t, "color");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        const res = readBorderColor(L, -1, "color");
+        luaPop(L, 1);
+        return res;
+    }
+    luaPop(L, 1);
+    return default;
+}
+
+fn luaUiBlur(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const builder = checkActiveUi(state, 1).builder;
+    const x = readFloat(state, 2, "ui:blur x");
+    const y = readFloat(state, 3, "ui:blur y");
+    const w = readFloat(state, 4, "ui:blur w");
+    const h = readFloat(state, 5, "ui:blur h");
+    const opts = optOptsTable(state, 6, "ui:blur");
+
+    const radius = readOptNonNegFloat(state, opts, "radius", 8.0);
+    var passes: u32 = 2;
+    if (opts) |t| {
+        lua.lua_getfield(state, t, "passes");
+        if (lua.lua_type(state, -1) != lua.LUA_TNIL) {
+            passes = @intCast(readNonNegInt(state, -1, "passes"));
+        }
+        luaPop(state, 1);
+    }
+
+    builder.cmds.append(builder.gpa, .{
+        .blur = .{
+            .x = x,
+            .y = y,
+            .w = w,
+            .h = h,
+            .radius = radius,
+            .passes = passes,
+        },
+    }) catch return raiseLuaError(state, "out of memory in ui:blur", .{});
+    return 0;
+}
+
+fn luaUiRect(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const builder = checkActiveUi(state, 1).builder;
+    const x = readFloat(state, 2, "ui:rect x");
+    const y = readFloat(state, 3, "ui:rect y");
+    const w = readFloat(state, 4, "ui:rect w");
+    const h = readFloat(state, 5, "ui:rect h");
+    const opts = optOptsTable(state, 6, "ui:rect");
+
+    const radius = readOptNonNegFloat(state, opts, "radius", 0.0);
+    const fill = readOptFill(state, opts, .{ .solid = .{ .r = 0.0, .g = 0.0, .b = 0.0, .a = 0.0 } });
+
+    builder.cmds.append(builder.gpa, .{
+        .rect = .{
+            .x = x,
+            .y = y,
+            .w = w,
+            .h = h,
+            .radius = radius,
+            .fill = fill,
+        },
+    }) catch return raiseLuaError(state, "out of memory in ui:rect", .{});
+    return 0;
+}
+
+fn luaUiBorder(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const builder = checkActiveUi(state, 1).builder;
+    const x = readFloat(state, 2, "ui:border x");
+    const y = readFloat(state, 3, "ui:border y");
+    const w = readFloat(state, 4, "ui:border w");
+    const h = readFloat(state, 5, "ui:border h");
+    const opts = optOptsTable(state, 6, "ui:border");
+
+    const width = readOptNonNegFloat(state, opts, "width", 1.0);
+    const radius = readOptNonNegFloat(state, opts, "radius", 0.0);
+    const fill = readOptFill(state, opts, .{ .solid = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 } });
+
+    builder.cmds.append(builder.gpa, .{
+        .border = .{
+            .x = x,
+            .y = y,
+            .w = w,
+            .h = h,
+            .width = width,
+            .radius = radius,
+            .fill = fill,
+        },
+    }) catch return raiseLuaError(state, "out of memory in ui:border", .{});
+    return 0;
+}
+
+fn luaUiLine(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const builder = checkActiveUi(state, 1).builder;
+    const x1 = readFloat(state, 2, "ui:line x1");
+    const y1 = readFloat(state, 3, "ui:line y1");
+    const x2 = readFloat(state, 4, "ui:line x2");
+    const y2 = readFloat(state, 5, "ui:line y2");
+    const opts = optOptsTable(state, 6, "ui:line");
+
+    const thickness = readOptNonNegFloat(state, opts, "thickness", 1.0);
+    const color = readOptColor(state, opts, "color", .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 });
+
+    builder.cmds.append(builder.gpa, .{
+        .line = .{
+            .x1 = x1,
+            .y1 = y1,
+            .x2 = x2,
+            .y2 = y2,
+            .thickness = thickness,
+            .color = color,
+        },
+    }) catch return raiseLuaError(state, "out of memory in ui:line", .{});
+    return 0;
+}
+
+fn luaUiShader(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const builder = checkActiveUi(state, 1).builder;
+    const name = luaToSlice(state, 2) orelse {
+        return raiseLuaError(state, "ui:shader arg #1 (name) must be a string", .{});
+    };
+    const x = readFloat(state, 3, "ui:shader x");
+    const y = readFloat(state, 4, "ui:shader y");
+    const w = readFloat(state, 5, "ui:shader w");
+    const h = readFloat(state, 6, "ui:shader h");
+    const opts = optOptsTable(state, 7, "ui:shader");
+
+    const radius = readOptNonNegFloat(state, opts, "radius", 0.0);
+    var params = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
+    if (opts) |t| {
+        lua.lua_getfield(state, t, "params");
+        const pt = lua.lua_type(state, -1);
+        if (pt == lua.LUA_TTABLE) {
+            const ptbl = lua.lua_gettop(state);
+            var i: usize = 0;
+            while (i < 4) : (i += 1) {
+                lua.lua_rawgeti(state, ptbl, @intCast(i + 1));
+                if (lua.lua_type(state, -1) != lua.LUA_TNIL) {
+                    params[i] = readFloat(state, -1, "shader.params");
+                }
+                luaPop(state, 1);
+            }
+        } else if (pt != lua.LUA_TNIL) {
+            luaPop(state, 1);
+            return raiseLuaError(state, "ui:shader opts.params must be a table", .{});
+        }
+        luaPop(state, 1);
+    }
+
+    const duped_name = builder.gpa.dupe(u8, name) catch {
+        return raiseLuaError(state, "out of memory in ui:shader", .{});
+    };
+    errdefer builder.gpa.free(duped_name);
+
+    builder.cmds.append(builder.gpa, .{
+        .shader = .{
+            .name = duped_name,
+            .x = x,
+            .y = y,
+            .w = w,
+            .h = h,
+            .radius = radius,
+            .params = params,
+        },
+    }) catch return raiseLuaError(state, "out of memory in ui:shader", .{});
+    return 0;
+}
+
+fn luaUiText(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const builder = checkActiveUi(state, 1).builder;
+    const text = luaToSlice(state, 2) orelse {
+        return raiseLuaError(state, "ui:text arg #1 (str) must be a string", .{});
+    };
+    const x = readFloat(state, 3, "ui:text x");
+    const y = readFloat(state, 4, "ui:text y");
+    const opts = optOptsTable(state, 5, "ui:text");
+
+    const max_w = readOptNonNegFloat(state, opts, "max_w", 0.0);
+    const color = readOptColor(state, opts, "color", .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 });
+    const shadow = readOptBool(state, opts, "shadow", false);
+    const shadow_color = readOptColor(state, opts, "shadow_color", .{ .r = 0.0, .g = 0.0, .b = 0.0, .a = 0.6 });
+    const scale = readOptNonNegFloat(state, opts, "scale", 1.0);
+
+    const duped_text = builder.gpa.dupe(u8, text) catch {
+        return raiseLuaError(state, "out of memory in ui:text", .{});
+    };
+    errdefer builder.gpa.free(duped_text);
+
+    builder.cmds.append(builder.gpa, .{
+        .text = .{
+            .text = duped_text,
+            .x = x,
+            .y = y,
+            .max_w = max_w,
+            .color = color,
+            .shadow = shadow,
+            .shadow_color = shadow_color,
+            .scale = scale,
+        },
+    }) catch return raiseLuaError(state, "out of memory in ui:text", .{});
+    return 0;
+}
+
+fn readOptionalCallbackField(
+    L: *lua.lua_State,
+    tbl: ?c_int,
+    key: [:0]const u8,
+) ?CallbackRef {
+    const t = tbl orelse return null;
+    lua.lua_getfield(L, t, key.ptr);
+    const vt = lua.lua_type(L, -1);
+    if (vt == lua.LUA_TNIL) {
+        luaPop(L, 1);
+        return null;
+    }
+    if (vt != lua.LUA_TFUNCTION) {
+        luaPop(L, 1);
+        _ = raiseLuaError(L, "ui:hit opts.{s} must be a function", .{key});
+        unreachable;
+    }
+    const ref_id = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+    return .{ .id = ref_id };
+}
+
+fn luaUiHit(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const builder = checkActiveUi(state, 1).builder;
+    const id = luaToSlice(state, 2) orelse {
+        return raiseLuaError(state, "ui:hit arg #1 (id) must be a string", .{});
+    };
+    if (id.len == 0) {
+        return raiseLuaError(state, "ui:hit id cannot be empty", .{});
+    }
+    const x = readFloat(state, 3, "ui:hit x");
+    const y = readFloat(state, 4, "ui:hit y");
+    const w = readFloat(state, 5, "ui:hit w");
+    const h = readFloat(state, 6, "ui:hit h");
+    const opts = optOptsTable(state, 7, "ui:hit");
+
+    const drag = readOptBool(state, opts, "drag", false);
+    const on_click = readOptionalCallbackField(state, opts, "on_click");
+    errdefer if (on_click) |ref| lua.luaL_unref(state, lua.LUA_REGISTRYINDEX, ref.id);
+    const on_double_click = readOptionalCallbackField(state, opts, "on_double_click");
+    errdefer if (on_double_click) |ref| lua.luaL_unref(state, lua.LUA_REGISTRYINDEX, ref.id);
+
+    const duped_id = builder.gpa.dupe(u8, id) catch {
+        return raiseLuaError(state, "out of memory in ui:hit", .{});
+    };
+    errdefer builder.gpa.free(duped_id);
+
+    builder.hits.append(builder.gpa, .{
+        .id = duped_id,
+        .x = x,
+        .y = y,
+        .w = w,
+        .h = h,
+        .drag = drag,
+        .on_click = on_click,
+        .on_double_click = on_double_click,
+    }) catch return raiseLuaError(state, "out of memory in ui:hit", .{});
     return 0;
 }

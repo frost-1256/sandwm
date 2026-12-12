@@ -4,9 +4,12 @@
 
 const std = @import("std");
 const config_mod = @import("../config.zig");
+const decoration_mod = @import("../decoration.zig");
 const engine_mod = @import("engine.zig");
 
 const Config = config_mod.Config;
+const Insets = config_mod.Insets;
+const DecorationState = decoration_mod.DecorationState;
 const CallbackRef = engine_mod.CallbackRef;
 pub const FocusWindowInfo = engine_mod.FocusWindowInfo;
 const HookEvent = engine_mod.HookEvent;
@@ -19,6 +22,7 @@ pub const ConfigRuntime = struct {
     factory: ScriptEngine.Factory,
     config: Config,
     engine: ?ScriptEngine = null,
+    config_gen: u64 = 1,
     config_path: ?[]u8 = null,
     in_script_call: u32 = 0,
     reload_pending: bool = false,
@@ -153,6 +157,8 @@ pub const ConfigRuntime = struct {
 
         self.config = new_config;
         self.engine = new_engine;
+        self.config_gen +%= 1;
+        if (self.config_gen == 0) self.config_gen = 1;
         self.invalidateEasingCache();
 
         old_config.deinit();
@@ -275,5 +281,143 @@ pub const ConfigRuntime = struct {
                 break :blk result;
             },
         };
+    }
+
+    pub fn updateDecorationInsets(
+        self: *ConfigRuntime,
+        state: *DecorationState,
+        window_id: u64,
+        title: []const u8,
+        focused: bool,
+        floating: bool,
+        fullscreen: bool,
+    ) Insets {
+        if (!self.config.decoration.enabled or fullscreen) {
+            state.insets = .{};
+            state.insets_key = .{
+                .focused = focused,
+                .floating = floating,
+                .fullscreen = fullscreen,
+                .title_hash = decoration_mod.hashTitle(title),
+                .config_gen = self.config_gen,
+                .valid = true,
+            };
+            return state.insets;
+        }
+
+        const expected = decoration_mod.InsetsCacheKey{
+            .focused = focused,
+            .floating = floating,
+            .fullscreen = fullscreen,
+            .title_hash = decoration_mod.hashTitle(title),
+            .config_gen = self.config_gen,
+            .valid = true,
+        };
+        if (state.insets_key.eql(expected)) return state.insets;
+
+        const evaluated: Insets = switch (self.config.decoration.insets) {
+            .none => .{},
+            .fixed => |ins| ins,
+            .callback => |ref| blk: {
+                const eng = self.engine orelse break :blk .{};
+                self.beginScriptCall();
+                const res = eng.callDecorationInsets(ref, window_id) catch Insets{};
+                self.endScriptCall();
+                break :blk res;
+            },
+        };
+        state.insets = evaluated;
+        state.insets_key = expected;
+        return evaluated;
+    }
+
+    pub fn updateDecorationState(
+        self: *ConfigRuntime,
+        state: *DecorationState,
+        gpa: std.mem.Allocator,
+        window_id: u64,
+        title: []const u8,
+        focused: bool,
+        floating: bool,
+        fullscreen: bool,
+        outer_w: i32,
+        outer_h: i32,
+    ) void {
+        const title_hash = decoration_mod.hashTitle(title);
+        if (!self.config.decoration.enabled or fullscreen) {
+            state.clearCmdsAndHits(gpa, self.engine, self.config_gen);
+            state.insets = .{};
+            state.insets_key = .{
+                .focused = focused,
+                .floating = floating,
+                .fullscreen = fullscreen,
+                .title_hash = title_hash,
+                .config_gen = self.config_gen,
+                .valid = true,
+            };
+            state.key = .{
+                .w = outer_w,
+                .h = outer_h,
+                .focused = focused,
+                .floating = floating,
+                .fullscreen = fullscreen,
+                .title_hash = title_hash,
+                .config_gen = self.config_gen,
+                .valid = true,
+            };
+            return;
+        }
+
+        const expected = decoration_mod.CacheKey{
+            .w = outer_w,
+            .h = outer_h,
+            .focused = focused,
+            .floating = floating,
+            .fullscreen = fullscreen,
+            .title_hash = title_hash,
+            .config_gen = self.config_gen,
+            .valid = true,
+        };
+        if (state.key.eql(expected)) return;
+
+        const gen_before = self.config_gen;
+        const insets = self.updateDecorationInsets(
+            state,
+            window_id,
+            title,
+            focused,
+            floating,
+            fullscreen,
+        );
+        state.clearCmdsAndHits(gpa, self.engine, gen_before);
+        state.hits_config_gen = gen_before;
+
+        if (self.config.decoration.draw) |draw_ref| {
+            if (self.engine) |eng| {
+                self.beginScriptCall();
+                eng.callDecorationDraw(
+                    draw_ref,
+                    window_id,
+                    outer_w,
+                    outer_h,
+                    insets,
+                    state.hovered_id,
+                    state.pressed_id,
+                    &state.cmds,
+                    &state.hits,
+                ) catch {};
+                self.endScriptCall();
+            }
+        }
+        state.eval_count += 1;
+        if (self.config_gen == gen_before) {
+            state.key = expected;
+        } else {
+            state.key.valid = false;
+        }
+    }
+
+    pub fn callDecorationCallback(self: *ConfigRuntime, ref: CallbackRef) void {
+        self.callKeybind(ref);
     }
 };

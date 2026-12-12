@@ -9,6 +9,7 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const animation = @import("animation.zig");
 const config_mod = @import("config.zig");
+const decoration_mod = @import("decoration.zig");
 const engine_mod = @import("script/engine.zig");
 const gles2_mod = @import("render/gles2.zig");
 const ipc_mod = @import("ipc.zig");
@@ -35,6 +36,23 @@ pub const CursorMode = enum {
     passthrough,
     move,
     resize,
+};
+
+pub const DecPressState = struct {
+    toplevel_id: u64,
+    hit_id: []u8,
+    press_x: f64,
+    press_y: f64,
+    press_time_ms: u32,
+    button: u32,
+    drag: bool,
+    dragging: bool = false,
+};
+
+pub const DecClickRecord = struct {
+    toplevel_id: u64,
+    hit_id: []u8,
+    time_ms: u32,
 };
 
 pub const Server = struct {
@@ -103,6 +121,8 @@ pub const Server = struct {
     grab_y: f64 = 0,
     grab_geobox: c.wlr_box = undefined,
     resize_edges: u32 = 0,
+    dec_press: ?DecPressState = null,
+    dec_last_click: ?DecClickRecord = null,
 
     startup_cmd: ?[]const u8 = null,
     startup_child: ?std.process.Child = null,
@@ -278,6 +298,9 @@ pub const Server = struct {
             g.deinit();
             self.gles2 = null;
         };
+        if (self.gles2) |g| {
+            g.syncNamedShaders(self.runtime.config.named_shaders.items);
+        }
 
         // Workspaces own their layout selection; seed each one from the
         // active configuration after the initial config load.
@@ -503,8 +526,24 @@ pub const Server = struct {
         self.spawn_once_seen.deinit(self.gpa);
 
         if (self.startup_cmd) |cmd| self.gpa.free(cmd);
+        self.clearDecPress();
+        self.clearDecLastClick();
 
         self.gpa.destroy(self);
+    }
+
+    pub fn clearDecPress(self: *Server) void {
+        if (self.dec_press) |press| {
+            self.gpa.free(press.hit_id);
+            self.dec_press = null;
+        }
+    }
+
+    pub fn clearDecLastClick(self: *Server) void {
+        if (self.dec_last_click) |rec| {
+            self.gpa.free(rec.hit_id);
+            self.dec_last_click = null;
+        }
     }
 
     pub fn isLocked(self: *const Server) bool {
@@ -739,6 +778,12 @@ pub const Server = struct {
             self.clearFocus();
         }
         if (self.grabbed == t) self.resetCursorMode();
+        if (self.dec_press) |press| {
+            if (press.toplevel_id == t.id) self.clearDecPress();
+        }
+        if (self.dec_last_click) |rec| {
+            if (rec.toplevel_id == t.id) self.clearDecLastClick();
+        }
     }
 
     /// Cycle forward through the active workspace's tiling order.
@@ -946,6 +991,9 @@ pub const Server = struct {
             for (order, 0..) |t, i| {
                 if (i >= written) break;
                 const rect = rects[i];
+                const insets = self.effectiveDecorationInsets(t);
+                const client_w = @max(1, rect.width - insets.left - insets.right);
+                const client_h = @max(1, rect.height - insets.top - insets.bottom);
                 t.target_geo = rect;
                 if (t.anim.animateTo(
                     animation.RectF.fromRect(rect),
@@ -963,8 +1011,8 @@ pub const Server = struct {
                     rect.width,
                     rect.height,
                 });
-                c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
-                _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, rect.width, rect.height);
+                c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x + insets.left, cur.y + insets.top);
+                _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, client_w, client_h);
                 self.protocols.syncToplevelOutput(t);
             }
         }
@@ -1078,8 +1126,11 @@ pub const Server = struct {
     fn floatingPlacement(self: *Server, t: *toplevel.Toplevel) layout_types.Rect {
         const geo = t.xdg_surface.geometry;
         const cur = t.xdg_toplevel.current;
-        var width = if (geo.width > 0) geo.width else if (cur.min_width > 0) cur.min_width else 640;
-        var height = if (geo.height > 0) geo.height else if (cur.min_height > 0) cur.min_height else 480;
+        const insets = self.effectiveDecorationInsets(t);
+        const base_w = if (geo.width > 0) geo.width else if (cur.min_width > 0) cur.min_width else 640;
+        const base_h = if (geo.height > 0) geo.height else if (cur.min_height > 0) cur.min_height else 480;
+        var width = base_w + insets.left + insets.right;
+        var height = base_h + insets.top + insets.bottom;
 
         const area = self.usableAreaForToplevel(t);
         if (area) |a| {
@@ -1172,12 +1223,46 @@ pub const Server = struct {
         return .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height };
     }
 
+    pub fn effectiveDecorationInsets(self: *Server, t: *toplevel.Toplevel) config_mod.Insets {
+        return self.runtime.updateDecorationInsets(
+            &t.decoration,
+            t.id,
+            toplevelTitle(t),
+            self.focused == t,
+            t.floating,
+            t.fullscreen,
+        );
+    }
+
+    pub fn prepareVisibleDecorations(self: *Server) void {
+        if (self.shutting_down) return;
+        const active_ws = self.workspaces.active;
+        for (self.mapped.items) |t| {
+            if (t.workspace != active_ws) continue;
+            const cur = if (t.anim.initialized) t.anim.current_geo.toRect() else t.target_geo;
+            self.runtime.updateDecorationState(
+                &t.decoration,
+                self.gpa,
+                t.id,
+                toplevelTitle(t),
+                self.focused == t,
+                t.floating,
+                t.fullscreen,
+                cur.width,
+                cur.height,
+            );
+        }
+    }
+
     fn applyWindowRect(
         self: *Server,
         t: *toplevel.Toplevel,
         rect: layout_types.Rect,
         animate: bool,
     ) void {
+        const insets = self.effectiveDecorationInsets(t);
+        const client_w = @max(1, rect.width - insets.left - insets.right);
+        const client_h = @max(1, rect.height - insets.top - insets.bottom);
         t.target_geo = rect;
         const now_ns = animation.monotonicNowNs();
         const anim_cfg = self.runtime.config.animations;
@@ -1194,8 +1279,8 @@ pub const Server = struct {
             t.anim.snap(animation.RectF.fromRect(rect), t.desiredOpacity());
         }
         const cur = t.anim.current_geo.toRect();
-        c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
-        _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, rect.width, rect.height);
+        c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x + insets.left, cur.y + insets.top);
+        _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, client_w, client_h);
         self.protocols.syncToplevelOutput(t);
     }
 
@@ -1219,7 +1304,8 @@ pub const Server = struct {
                 active_count += 1;
             }
             const cur = t.anim.current_geo.toRect();
-            c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
+            const insets = self.effectiveDecorationInsets(t);
+            c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x + insets.left, cur.y + insets.top);
         }
         self.animator.any_active = still_active;
         self.animator.active_count = active_count;
@@ -1390,6 +1476,7 @@ pub const Server = struct {
 
         if (self.gles2) |g| {
             g.updateCustomShader(self.runtime.config.style.custom_shader);
+            g.syncNamedShaders(self.runtime.config.named_shaders.items);
         }
 
         // Start/stop/restart xwayland-satellite when `sand.xwayland` changed.
@@ -1401,6 +1488,9 @@ pub const Server = struct {
             if (t.anim.animateOpacity(t.desiredOpacity(), anim_cfg, now_ns)) {
                 self.animator.markActive();
             }
+        }
+        for (self.toplevels.items) |t| {
+            t.decoration.invalidate();
         }
 
         self.last_hover_toplevel_id = null;
@@ -1465,10 +1555,16 @@ pub const Server = struct {
         .closeFocused = hostCloseFocused,
         .getWindowAppId = hostGetWindowAppId,
         .getWindowTitle = hostGetWindowTitle,
+        .isWindowFocused = hostIsWindowFocused,
+        .isWindowFloating = hostIsWindowFloating,
+        .isWindowFullscreen = hostIsWindowFullscreen,
+        .getWindowWorkspace = hostGetWindowWorkspace,
         .closeWindow = hostCloseWindow,
         .setWindowOpacity = hostSetWindowOpacity,
         .setWindowFloating = hostSetWindowFloating,
         .setWindowFullscreen = hostSetWindowFullscreen,
+        .toggleWindowFloating = hostToggleWindowFloating,
+        .toggleWindowFullscreen = hostToggleWindowFullscreen,
         .toggleFullscreen = hostToggleFullscreen,
         .log = hostLog,
         .setLayout = hostSetLayout,
@@ -1489,27 +1585,52 @@ pub const Server = struct {
         self.grabbed = t;
         self.cursor_mode = mode;
 
+        const insets = self.effectiveDecorationInsets(t);
         if (mode == .move) {
-            self.grab_x = self.cursor.x - @as(f64, @floatFromInt(t.scene_tree.node.x));
-            self.grab_y = self.cursor.y - @as(f64, @floatFromInt(t.scene_tree.node.y));
+            const outer_x = if (t.anim.initialized)
+                t.anim.current_geo.toRect().x
+            else if (t.target_geo.width > 0)
+                t.target_geo.x
+            else
+                t.scene_tree.node.x - insets.left;
+            const outer_y = if (t.anim.initialized)
+                t.anim.current_geo.toRect().y
+            else if (t.target_geo.height > 0)
+                t.target_geo.y
+            else
+                t.scene_tree.node.y - insets.top;
+            self.grab_x = self.cursor.x - @as(f64, @floatFromInt(outer_x));
+            self.grab_y = self.cursor.y - @as(f64, @floatFromInt(outer_y));
         } else {
-            const geo = t.xdg_surface.geometry;
-            const border_x = @as(f64, @floatFromInt(t.scene_tree.node.x + geo.x)) +
+            const cur = if (t.anim.initialized) t.anim.current_geo.toRect() else t.target_geo;
+            const box: c.wlr_box = if (cur.width > 0 and cur.height > 0) .{
+                .x = cur.x,
+                .y = cur.y,
+                .width = cur.width,
+                .height = cur.height,
+            } else blk: {
+                const geo = t.xdg_surface.geometry;
+                break :blk .{
+                    .x = t.scene_tree.node.x - insets.left + geo.x,
+                    .y = t.scene_tree.node.y - insets.top + geo.y,
+                    .width = geo.width + insets.left + insets.right,
+                    .height = geo.height + insets.top + insets.bottom,
+                };
+            };
+            const border_x = @as(f64, @floatFromInt(box.x)) +
                 (if ((edges & @as(u32, @intCast(c.WLR_EDGE_RIGHT))) != 0)
-                    @as(f64, @floatFromInt(geo.width))
+                    @as(f64, @floatFromInt(box.width))
                 else
                     0);
-            const border_y = @as(f64, @floatFromInt(t.scene_tree.node.y + geo.y)) +
+            const border_y = @as(f64, @floatFromInt(box.y)) +
                 (if ((edges & @as(u32, @intCast(c.WLR_EDGE_BOTTOM))) != 0)
-                    @as(f64, @floatFromInt(geo.height))
+                    @as(f64, @floatFromInt(box.height))
                 else
                     0);
             self.grab_x = self.cursor.x - border_x;
             self.grab_y = self.cursor.y - border_y;
 
-            self.grab_geobox = geo;
-            self.grab_geobox.x += t.scene_tree.node.x;
-            self.grab_geobox.y += t.scene_tree.node.y;
+            self.grab_geobox = box;
             self.resize_edges = edges;
         }
     }
@@ -1669,6 +1790,30 @@ fn hostGetWindowTitle(ctx: *anyopaque, window_id: u64) []const u8 {
     return toplevelTitle(t);
 }
 
+fn hostIsWindowFocused(ctx: *anyopaque, window_id: u64) bool {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return false;
+    return self.focused == t;
+}
+
+fn hostIsWindowFloating(ctx: *anyopaque, window_id: u64) bool {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return false;
+    return t.floating;
+}
+
+fn hostIsWindowFullscreen(ctx: *anyopaque, window_id: u64) bool {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return false;
+    return t.fullscreen;
+}
+
+fn hostGetWindowWorkspace(ctx: *anyopaque, window_id: u64) u32 {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return 0;
+    return t.workspace;
+}
+
 fn hostCloseWindow(ctx: *anyopaque, window_id: u64) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     const t = self.findToplevelById(window_id) orelse return;
@@ -1700,6 +1845,19 @@ fn hostSetWindowFloating(ctx: *anyopaque, window_id: u64, floating: bool) void {
 fn hostSetWindowFullscreen(ctx: *anyopaque, window_id: u64, fullscreen: bool) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     self.setToplevelFullscreenById(window_id, fullscreen);
+}
+
+fn hostToggleWindowFloating(ctx: *anyopaque, window_id: u64) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return;
+    if (t.fullscreen) return;
+    self.setToplevelFloating(t, !t.floating);
+}
+
+fn hostToggleWindowFullscreen(ctx: *anyopaque, window_id: u64) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return;
+    self.setToplevelFullscreen(t, !t.fullscreen);
 }
 
 fn hostToggleFullscreen(ctx: *anyopaque) void {

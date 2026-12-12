@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("c.zig").c;
 const animation = @import("animation.zig");
+const decoration_mod = @import("decoration.zig");
 const layer_mod = @import("layer.zig");
 const layout_types = @import("layout/types.zig");
 const protocols_mod = @import("protocols.zig");
@@ -32,6 +33,8 @@ pub const Toplevel = struct {
     target_geo: layout_types.Rect = .{},
     /// Per-window geometry & opacity animation state.
     anim: animation.WindowAnim = .{},
+    /// Per-window programmable decoration cache (insets, draw cmds, hit regions).
+    decoration: decoration_mod.DecorationState = .{},
     mapped_once: bool = false,
     foreign: protocols_mod.ForeignToplevel = .{},
 
@@ -384,6 +387,7 @@ fn handleUnmap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     }
     toplevel.anim.initialized = false;
     toplevel.anim.active = false;
+    toplevel.decoration.invalidate();
     toplevel.server.protocols.onToplevelUnmapOrDestroy(toplevel);
     toplevel.server.forgetToplevel(toplevel);
     toplevel.server.arrange();
@@ -426,6 +430,7 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
 
     server.protocols.onToplevelUnmapOrDestroy(toplevel);
     server.forgetToplevel(toplevel);
+    toplevel.decoration.deinit(server.gpa, server.runtime.engine, server.runtime.config_gen);
     server.removeToplevelRecord(toplevel);
     server.gpa.destroy(toplevel);
 
@@ -471,12 +476,16 @@ fn handleSetTitle(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) voi
     _ = data;
     const toplevel: *Toplevel = @fieldParentPtr("set_title", listener.?);
     toplevel.server.protocols.onToplevelMetaChanged(toplevel);
+    toplevel.decoration.invalidate();
+    toplevel.server.scheduleAllOutputFrames();
 }
 
 fn handleSetAppId(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     _ = data;
     const toplevel: *Toplevel = @fieldParentPtr("set_app_id", listener.?);
     toplevel.server.protocols.onToplevelMetaChanged(toplevel);
+    toplevel.decoration.invalidate();
+    toplevel.server.scheduleAllOutputFrames();
 }
 
 fn handlePopupCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {

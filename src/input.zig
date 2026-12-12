@@ -277,19 +277,153 @@ pub fn handleCursorMotionAbsolute(listener: ?*c.wl_listener, data: ?*anyopaque) 
     processCursorMotion(server, event.time_msec);
 }
 
+const BTN_LEFT: u32 = 0x110;
+const DRAG_THRESHOLD_PX: f64 = 3.0;
+const DOUBLE_CLICK_MS: u32 = 400;
+
+const OuterRect = struct {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+};
+
+fn toplevelOuterRect(t: *const toplevel.Toplevel) OuterRect {
+    if (t.anim.initialized) {
+        return .{
+            .x = @floatCast(t.anim.current_geo.x),
+            .y = @floatCast(t.anim.current_geo.y),
+            .w = @floatCast(t.anim.current_geo.width),
+            .h = @floatCast(t.anim.current_geo.height),
+        };
+    }
+    if (t.target_geo.width > 0 and t.target_geo.height > 0) {
+        return .{
+            .x = @floatFromInt(t.target_geo.x),
+            .y = @floatFromInt(t.target_geo.y),
+            .w = @floatFromInt(t.target_geo.width),
+            .h = @floatFromInt(t.target_geo.height),
+        };
+    }
+    return .{
+        .x = @floatFromInt(t.scene_tree.node.x),
+        .y = @floatFromInt(t.scene_tree.node.y),
+        .w = 0.0,
+        .h = 0.0,
+    };
+}
+
+const DecorationHit = struct {
+    toplevel: *toplevel.Toplevel,
+    local_x: f32,
+    local_y: f32,
+};
+
+fn classifyPointerTarget(
+    server: *Server,
+    lx: f64,
+    ly: f64,
+    hit_node: ?*c.wlr_scene_node,
+    hit_sx: f64,
+    hit_sy: f64,
+) union(enum) {
+    layer: layer_mod.Hit,
+    decoration: DecorationHit,
+    client: toplevel.Hit,
+    none,
+} {
+    const layer_hit: ?layer_mod.Hit = if (hit_node != null and hasMappedLayerSurface(server))
+        layer_mod.hitTestFromNode(server, hit_node.?, hit_sx, hit_sy)
+    else
+        null;
+
+    if (layer_hit) |lh| {
+        if (lh.layer_surface.layerIndex() >= layer_mod.LAYER_TOP) {
+            return .{ .layer = lh };
+        }
+    }
+
+    const client_hit: ?toplevel.Hit = if (hit_node) |node|
+        toplevel.hitTestFromNode(server, node, hit_sx, hit_sy)
+    else
+        null;
+
+    const deco_enabled = server.runtime.config.decoration.enabled;
+    const active_ws = server.workspaces.active;
+    const head = &server.windows_tree.children;
+    var link = head.prev;
+    while (link != null and link != head) : (link = link.*.prev) {
+        const link_ptr: *c.wl_list = @ptrCast(link.?);
+        const node: *c.wlr_scene_node = @fieldParentPtr("link", link_ptr);
+        const ptr = node.data orelse continue;
+        const t: *toplevel.Toplevel = @ptrCast(@alignCast(ptr));
+        if (!t.mapped or t.workspace != active_ws) continue;
+
+        if (client_hit) |ch| {
+            if (ch.toplevel == t and (t.fullscreen or ch.surface != t.wlr_surface)) {
+                return .{ .client = ch };
+            }
+        }
+
+        if (deco_enabled and !t.fullscreen) {
+            const outer = toplevelOuterRect(t);
+            if (outer.w > 0.0 and outer.h > 0.0 and
+                lx >= outer.x and lx < outer.x + outer.w and
+                ly >= outer.y and ly < outer.y + outer.h)
+            {
+                const ins = t.decoration.insets;
+                const left: f64 = @floatFromInt(@max(ins.left, 0));
+                const top: f64 = @floatFromInt(@max(ins.top, 0));
+                const right: f64 = @floatFromInt(@max(ins.right, 0));
+                const bottom: f64 = @floatFromInt(@max(ins.bottom, 0));
+                const cx0 = outer.x + left;
+                const cy0 = outer.y + top;
+                const cx1 = outer.x + outer.w - right;
+                const cy1 = outer.y + outer.h - bottom;
+                const in_client = lx >= cx0 and lx < cx1 and ly >= cy0 and ly < cy1;
+                if (!in_client) {
+                    return .{ .decoration = .{
+                        .toplevel = t,
+                        .local_x = @floatCast(lx - outer.x),
+                        .local_y = @floatCast(ly - outer.y),
+                    } };
+                }
+            }
+        }
+
+        if (client_hit) |ch| {
+            if (ch.toplevel == t) return .{ .client = ch };
+        }
+    }
+
+    if (client_hit) |ch| return .{ .client = ch };
+    if (layer_hit) |lh| return .{ .layer = lh };
+    return .none;
+}
+
+fn updateDecorationHover(server: *Server, active_t: ?*toplevel.Toplevel, hovered_id: ?[]const u8) void {
+    var changed = false;
+    for (server.mapped.items) |t| {
+        const target_id: ?[]const u8 = if (active_t != null and t == active_t.?) hovered_id else null;
+        if (t.decoration.setHovered(server.gpa, target_id)) {
+            changed = true;
+        }
+    }
+    if (changed) server.scheduleAllOutputFrames();
+}
+
 pub fn handleCursorButton(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     const server: *Server = @fieldParentPtr("cursor_button", listener.?);
     const event: *c.wlr_pointer_button_event = @ptrCast(@alignCast(data.?));
     server.protocols.notifyIdleActivity();
 
-    _ = c.wlr_seat_pointer_notify_button(
-        server.seat,
-        event.time_msec,
-        event.button,
-        event.state,
-    );
-
     if (server.isLocked()) {
+        _ = c.wlr_seat_pointer_notify_button(
+            server.seat,
+            event.time_msec,
+            event.button,
+            event.state,
+        );
         if (event.state == @as(c_uint, @intCast(c.WL_POINTER_BUTTON_STATE_PRESSED))) {
             if (server.protocols.lockHitTest(server.cursor.x, server.cursor.y)) |hit| {
                 server.notifyKeyboardEnter(hit.lock_surface.wlr_lock_surface.surface);
@@ -299,19 +433,147 @@ pub fn handleCursorButton(listener: ?*c.wl_listener, data: ?*anyopaque) callconv
     }
 
     if (event.state == @as(c_uint, @intCast(c.WL_POINTER_BUTTON_STATE_PRESSED))) {
-        // Layer surfaces are on top of windows; ON_DEMAND/EXCLUSIVE surfaces
-        // take keyboard focus when clicked (fuzzel, menus, ...).
-        if (layer_mod.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
-            const is_popup = c.wlr_xdg_popup_try_from_wlr_surface(hit.surface) != null;
-            if (hit.layer_surface.acceptsKeyboard()) {
-                server.focusLayerSurface(hit.layer_surface, if (is_popup) hit.surface else null);
-            } else if (is_popup) {
-                server.focusLayerPopup(hit.layer_surface, hit.surface);
-            }
-        } else if (toplevel.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
-            server.focusToplevel(hit.toplevel);
+        server.prepareVisibleDecorations();
+        var hit_sx: f64 = 0;
+        var hit_sy: f64 = 0;
+        const node_c = c.wlr_scene_node_at(
+            &server.scene.tree.node,
+            server.cursor.x,
+            server.cursor.y,
+            &hit_sx,
+            &hit_sy,
+        );
+        const hit_node: ?*c.wlr_scene_node = if (node_c) |raw| @ptrCast(raw) else null;
+
+        switch (classifyPointerTarget(server, server.cursor.x, server.cursor.y, hit_node, hit_sx, hit_sy)) {
+            .decoration => |dh| {
+                const t = dh.toplevel;
+                server.focusToplevel(t);
+                const hit_opt = t.decoration.hitTest(dh.local_x, dh.local_y);
+                if (event.button == BTN_LEFT) {
+                    server.clearDecPress();
+                    if (t.decoration.setPressed(server.gpa, if (hit_opt) |h| h.id else null)) {
+                        server.scheduleAllOutputFrames();
+                    }
+                    if (hit_opt) |hit| {
+                        if (server.gpa.dupe(u8, hit.id)) |duped_id| {
+                            server.dec_press = .{
+                                .toplevel_id = t.id,
+                                .hit_id = duped_id,
+                                .press_x = server.cursor.x,
+                                .press_y = server.cursor.y,
+                                .press_time_ms = event.time_msec,
+                                .button = event.button,
+                                .drag = hit.drag,
+                                .dragging = false,
+                            };
+                            if (hit.drag and hit.on_click == null and hit.on_double_click == null) {
+                                server.dec_press.?.dragging = true;
+                                server.beginInteractive(t, .move, 0);
+                            }
+                        } else |_| {}
+                    }
+                }
+                return;
+            },
+            .layer => |hit| {
+                _ = c.wlr_seat_pointer_notify_button(
+                    server.seat,
+                    event.time_msec,
+                    event.button,
+                    event.state,
+                );
+                const is_popup = c.wlr_xdg_popup_try_from_wlr_surface(hit.surface) != null;
+                if (hit.layer_surface.acceptsKeyboard()) {
+                    server.focusLayerSurface(hit.layer_surface, if (is_popup) hit.surface else null);
+                } else if (is_popup) {
+                    server.focusLayerPopup(hit.layer_surface, hit.surface);
+                }
+            },
+            .client => |hit| {
+                _ = c.wlr_seat_pointer_notify_button(
+                    server.seat,
+                    event.time_msec,
+                    event.button,
+                    event.state,
+                );
+                server.focusToplevel(hit.toplevel);
+            },
+            .none => {
+                _ = c.wlr_seat_pointer_notify_button(
+                    server.seat,
+                    event.time_msec,
+                    event.button,
+                    event.state,
+                );
+            },
         }
     } else {
+        if (server.dec_press) |press| {
+            server.dec_press = null;
+            defer server.gpa.free(press.hit_id);
+
+            const maybe_t = server.findToplevelById(press.toplevel_id);
+            if (maybe_t) |t| {
+                if (t.decoration.setPressed(server.gpa, null)) {
+                    server.scheduleAllOutputFrames();
+                }
+            }
+            if (server.cursor_mode != .passthrough) {
+                server.resetCursorMode();
+            }
+
+            if (!press.dragging and press.button == BTN_LEFT) {
+                if (maybe_t) |t| {
+                    if (!t.fullscreen) {
+                        const outer = toplevelOuterRect(t);
+                        const lx: f32 = @floatCast(server.cursor.x - outer.x);
+                        const ly: f32 = @floatCast(server.cursor.y - outer.y);
+                        if (t.decoration.hitTest(lx, ly)) |hit| {
+                            if (std.mem.eql(u8, hit.id, press.hit_id)) {
+                                const on_click = hit.on_click;
+                                const on_double_click = hit.on_double_click;
+                                const is_double = if (server.dec_last_click) |last|
+                                    last.toplevel_id == press.toplevel_id and
+                                        std.mem.eql(u8, last.hit_id, press.hit_id) and
+                                        (event.time_msec -% last.time_ms) <= DOUBLE_CLICK_MS
+                                else
+                                    false;
+
+                                if (on_click) |cb| {
+                                    server.runtime.callDecorationCallback(cb);
+                                }
+                                if (is_double) {
+                                    server.clearDecLastClick();
+                                    if (on_double_click) |dcb| {
+                                        if (server.findToplevelById(press.toplevel_id) != null) {
+                                            server.runtime.callDecorationCallback(dcb);
+                                        }
+                                    }
+                                } else if (server.findToplevelById(press.toplevel_id) != null) {
+                                    server.clearDecLastClick();
+                                    if (server.gpa.dupe(u8, press.hit_id)) |duped| {
+                                        server.dec_last_click = .{
+                                            .toplevel_id = press.toplevel_id,
+                                            .hit_id = duped,
+                                            .time_ms = event.time_msec,
+                                        };
+                                    } else |_| {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        _ = c.wlr_seat_pointer_notify_button(
+            server.seat,
+            event.time_msec,
+            event.button,
+            event.state,
+        );
         server.resetCursorMode();
     }
 }
@@ -356,16 +618,53 @@ pub fn handleRequestSetSelection(listener: ?*c.wl_listener, data: ?*anyopaque) c
 }
 
 fn processCursorMotion(server: *Server, time_msec: u32) void {
+    if (server.cursor_mode == .passthrough) {
+        if (server.dec_press) |*press| {
+            if (press.drag and !press.dragging) {
+                const dx = server.cursor.x - press.press_x;
+                const dy = server.cursor.y - press.press_y;
+                if (dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) {
+                    if (server.findToplevelById(press.toplevel_id)) |t| {
+                        press.dragging = true;
+                        if (t.decoration.setPressed(server.gpa, null)) {
+                            server.scheduleAllOutputFrames();
+                        }
+                        const outer = toplevelOuterRect(t);
+                        server.grabbed = t;
+                        server.cursor_mode = .move;
+                        server.grab_x = press.press_x - outer.x;
+                        server.grab_y = press.press_y - outer.y;
+                    }
+                }
+            }
+        }
+    }
+
     switch (server.cursor_mode) {
         .move => {
             if (server.grabbed) |t| {
-                const x: i32 = @intFromFloat(server.cursor.x - server.grab_x);
-                const y: i32 = @intFromFloat(server.cursor.y - server.grab_y);
-                c.wlr_scene_node_set_position(&t.scene_tree.node, x, y);
+                const x: i32 = @intFromFloat(@round(server.cursor.x - server.grab_x));
+                const y: i32 = @intFromFloat(@round(server.cursor.y - server.grab_y));
+                const insets = server.effectiveDecorationInsets(t);
+                c.wlr_scene_node_set_position(&t.scene_tree.node, x + insets.left, y + insets.top);
                 const geo = t.xdg_surface.geometry;
-                const w: f32 = if (geo.width > 0) @floatFromInt(geo.width) else t.anim.current_geo.width;
-                const h: f32 = if (geo.height > 0) @floatFromInt(geo.height) else t.anim.current_geo.height;
-                t.target_geo = .{ .x = x, .y = y, .width = @intFromFloat(w), .height = @intFromFloat(h) };
+                const w: f32 = if (t.target_geo.width > 0)
+                    @floatFromInt(t.target_geo.width)
+                else if (t.anim.current_geo.width > 0.5)
+                    t.anim.current_geo.width
+                else if (geo.width > 0)
+                    @floatFromInt(geo.width + insets.left + insets.right)
+                else
+                    640.0;
+                const h: f32 = if (t.target_geo.height > 0)
+                    @floatFromInt(t.target_geo.height)
+                else if (t.anim.current_geo.height > 0.5)
+                    t.anim.current_geo.height
+                else if (geo.height > 0)
+                    @floatFromInt(geo.height + insets.top + insets.bottom)
+                else
+                    480.0;
+                t.target_geo = .{ .x = x, .y = y, .width = @intFromFloat(@round(w)), .height = @intFromFloat(@round(h)) };
                 t.anim.snap(.{ .x = @floatFromInt(x), .y = @floatFromInt(y), .width = w, .height = h }, t.desiredOpacity());
                 server.scheduleAllOutputFrames();
             }
@@ -391,9 +690,12 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
         return;
     }
 
-    // Resolve the topmost scene node once, then classify it for layer surfaces
-    // and toplevels. The old code walked the scene graph twice for every
-    // pointer event (1000 Hz mice), once per hit test.
+    if (server.runtime.config.decoration.enabled) {
+        server.prepareVisibleDecorations();
+    }
+
+    // Resolve the topmost scene node once, then classify it across layer
+    // surfaces, decoration hit regions, and toplevel client surfaces.
     var hit_sx: f64 = 0;
     var hit_sy: f64 = 0;
     const node_c = c.wlr_scene_node_at(
@@ -405,18 +707,30 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
     );
     const hit_node: ?*c.wlr_scene_node = if (node_c) |raw| @ptrCast(raw) else null;
 
-    if (hit_node != null and hasMappedLayerSurface(server)) {
-        if (layer_mod.hitTestFromNode(server, hit_node.?, hit_sx, hit_sy)) |hit| {
+    switch (classifyPointerTarget(server, server.cursor.x, server.cursor.y, hit_node, hit_sx, hit_sy)) {
+        .layer => |hit| {
+            updateDecorationHover(server, null, null);
             c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
             c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
             server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
             server.last_hover_toplevel_id = null;
             return;
-        }
-    }
+        },
+        .decoration => |dh| {
+            const hit_opt = dh.toplevel.decoration.hitTest(dh.local_x, dh.local_y);
+            updateDecorationHover(server, dh.toplevel, if (hit_opt) |h| h.id else null);
+            c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
+            c.wlr_seat_pointer_clear_focus(server.seat);
+            server.protocols.onPointerFocusChanged(null, 0, 0);
 
-    if (hit_node) |node| {
-        if (toplevel.hitTestFromNode(server, node, hit_sx, hit_sy)) |hit| {
+            const exclusive_layer_focused = if (server.focused_layer) |ls| ls.wantsKeyboardOnMap() else false;
+            if (!exclusive_layer_focused) {
+                server.maybeFocusFollowMouse(dh.toplevel);
+            }
+            return;
+        },
+        .client => |hit| {
+            updateDecorationHover(server, null, null);
             c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
             c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
             server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
@@ -426,9 +740,11 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
                 server.maybeFocusFollowMouse(hit.toplevel);
             }
             return;
-        }
+        },
+        .none => {},
     }
 
+    updateDecorationHover(server, null, null);
     server.last_hover_toplevel_id = null;
     c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
     c.wlr_seat_pointer_clear_focus(server.seat);
@@ -443,7 +759,9 @@ fn hasMappedLayerSurface(server: *const Server) bool {
 }
 
 fn resizeToplevel(server: *Server, t: *toplevel.Toplevel) void {
-    const geo = t.xdg_surface.geometry;
+    const insets = server.effectiveDecorationInsets(t);
+    const min_w = insets.left + insets.right + 1;
+    const min_h = insets.top + insets.bottom + 1;
     const border_x = server.cursor.x - server.grab_x;
     const border_y = server.cursor.y - server.grab_y;
 
@@ -454,33 +772,35 @@ fn resizeToplevel(server: *Server, t: *toplevel.Toplevel) void {
 
     if ((server.resize_edges & @as(u32, @intCast(c.WLR_EDGE_TOP))) != 0) {
         new_top = @intFromFloat(border_y);
-        if (new_top >= new_bottom) new_top = new_bottom - 1;
+        if (new_top > new_bottom - min_h) new_top = new_bottom - min_h;
     } else if ((server.resize_edges & @as(u32, @intCast(c.WLR_EDGE_BOTTOM))) != 0) {
         new_bottom = @intFromFloat(border_y);
-        if (new_bottom <= new_top) new_bottom = new_top + 1;
+        if (new_bottom < new_top + min_h) new_bottom = new_top + min_h;
     }
 
     if ((server.resize_edges & @as(u32, @intCast(c.WLR_EDGE_LEFT))) != 0) {
         new_left = @intFromFloat(border_x);
-        if (new_left >= new_right) new_left = new_right - 1;
+        if (new_left > new_right - min_w) new_left = new_right - min_w;
     } else if ((server.resize_edges & @as(u32, @intCast(c.WLR_EDGE_RIGHT))) != 0) {
         new_right = @intFromFloat(border_x);
-        if (new_right <= new_left) new_right = new_left + 1;
+        if (new_right < new_left + min_w) new_right = new_left + min_w;
     }
 
-    const rx = new_left - geo.x;
-    const ry = new_top - geo.y;
+    const rx = new_left;
+    const ry = new_top;
     const rw = new_right - new_left;
     const rh = new_bottom - new_top;
+    const client_w = @max(1, rw - insets.left - insets.right);
+    const client_h = @max(1, rh - insets.top - insets.bottom);
     c.wlr_scene_node_set_position(
         &t.scene_tree.node,
-        rx,
-        ry,
+        rx + insets.left,
+        ry + insets.top,
     );
     _ = c.wlr_xdg_toplevel_set_size(
         t.xdg_toplevel,
-        rw,
-        rh,
+        client_w,
+        client_h,
     );
     t.target_geo = .{ .x = rx, .y = ry, .width = rw, .height = rh };
     t.anim.snap(.{

@@ -64,6 +64,34 @@ pub const BorderColor = union(enum) {
     };
 };
 
+pub const Insets = struct {
+    top: i32 = 0,
+    right: i32 = 0,
+    bottom: i32 = 0,
+    left: i32 = 0,
+
+    pub fn eql(a: Insets, b: Insets) bool {
+        return a.top == b.top and a.right == b.right and a.bottom == b.bottom and a.left == b.left;
+    }
+};
+
+pub const NamedShader = struct {
+    name: []const u8,
+    source: []const u8,
+};
+
+pub const InsetsSpec = union(enum) {
+    none,
+    fixed: Insets,
+    callback: CallbackRef,
+};
+
+pub const DecorationConfig = struct {
+    enabled: bool = false,
+    insets: InsetsSpec = .none,
+    draw: ?CallbackRef = null,
+};
+
 pub const BlurConfig = struct {
     enabled: bool = false,
     radius: f32 = 8.0,
@@ -396,6 +424,8 @@ pub const Config = struct {
     hooks: Hooks = .{},
     xwayland: XwaylandConfig = .{},
     focus_follows_mouse: FocusFollowsMouse = .disabled,
+    decoration: DecorationConfig = .{},
+    named_shaders: std.ArrayListUnmanaged(NamedShader) = .{},
     /// Non-owning handle to the engine whose callbacks/custom easings are stored here.
     engine: ?ScriptEngine = null,
 
@@ -427,6 +457,37 @@ pub const Config = struct {
         self.keybinds.deinit(self.gpa);
         self.hooks.deinit(self.gpa);
         self.xwayland.deinit(self.gpa);
+        for (self.named_shaders.items) |shader| {
+            self.gpa.free(shader.name);
+            self.gpa.free(shader.source);
+        }
+        self.named_shaders.deinit(self.gpa);
+    }
+
+    pub fn registerShader(self: *Config, name: []const u8, source: []const u8) !void {
+        for (self.named_shaders.items) |*item| {
+            if (std.mem.eql(u8, item.name, name)) {
+                const new_src = try self.gpa.dupe(u8, source);
+                self.gpa.free(item.source);
+                item.source = new_src;
+                return;
+            }
+        }
+        const duped_name = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(duped_name);
+        const duped_src = try self.gpa.dupe(u8, source);
+        errdefer self.gpa.free(duped_src);
+        try self.named_shaders.append(self.gpa, .{
+            .name = duped_name,
+            .source = duped_src,
+        });
+    }
+
+    pub fn findShader(self: *const Config, name: []const u8) ?[]const u8 {
+        for (self.named_shaders.items) |item| {
+            if (std.mem.eql(u8, item.name, name)) return item.source;
+        }
+        return null;
     }
 
     pub fn addKeybind(
