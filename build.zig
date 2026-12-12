@@ -63,9 +63,27 @@ pub fn build(b: *std.Build) void {
         "wlr-layer-shell-unstable-v1-protocol.c",
     );
 
+    const output_power_xml = b.pathJoin(&.{
+        wlr_protocols_dir,
+        "unstable",
+        "wlr-output-power-management-unstable-v1.xml",
+    });
+    const output_power_header = generateProtocol(
+        b,
+        "server-header",
+        output_power_xml,
+        "wlr-output-power-management-unstable-v1-protocol.h",
+    );
+    const output_power_code = generateProtocol(
+        b,
+        "private-code",
+        output_power_xml,
+        "wlr-output-power-management-unstable-v1-protocol.c",
+    );
+
     const protocols = ProtocolSources{
-        .headers = &.{ xdg_shell_header, layer_shell_header },
-        .codes = &.{ xdg_shell_code, layer_shell_code },
+        .headers = &.{ xdg_shell_header, layer_shell_header, output_power_header },
+        .codes = &.{ xdg_shell_code, layer_shell_code, output_power_code },
     };
 
     const exe = b.addExecutable(.{

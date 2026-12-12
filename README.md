@@ -6,7 +6,7 @@ be pleasant for daily use: tiling layouts, a Lua configuration language with
 safe hot reload, a custom GLES2 renderer, wlr-layer-shell support for bars and
 launchers, and a small IPC interface for scripting.
 
-Phases 1–5 are implemented:
+Phases 1–6 are implemented:
 
 - **Phase 1** — Nix dev shell, build system, minimal compositor with
   xdg-shell windows, keyboard/pointer input and a wlroots scene graph.
@@ -20,6 +20,9 @@ Phases 1–5 are implemented:
 - **Phase 5** — wlr-layer-shell (waybar, swaybg, fuzzel, notifications, …),
   `exclusive_zone`-aware tiling, the `sandwm` IPC socket and the `sandctl`
   command-line client.
+- **Phase 6** — Comprehensive Wayland protocol suite for QuickShell, Noctalia,
+  bars/docks, screen lockers, clipboard managers, screenshots, browsers, Qt6
+  and GTK4 applications.
 
 ## Features
 
@@ -494,6 +497,65 @@ The `workspaces` schema is convenient for waybar custom modules:
 }
 ```
 
+## Supported Wayland Protocols
+
+sandwm implements the core Wayland and wlroots 0.20.2 protocol ecosystem for
+desktop shells (QuickShell, Noctalia, Waybar), screen lockers, screenshot tools,
+clipboard managers, browsers, and Qt6/GTK4 applications:
+
+### Core & Display / Scaling / Buffers
+- `wl_compositor` (v6), `wl_subcompositor` (v1), `wl_shm` (v2), `wl_seat` (v9),
+  `wl_output` (v4), `wl_data_device_manager` (v3), `wl_fixes` (v1)
+- `xdg_wm_base` (`xdg-shell`, v7) with server-side popup unconstraining
+- `zwlr_layer_shell_v1` (v5) including nested `xdg_popup` positioning,
+  unconstraining, and popup keyboard grabs
+- `zxdg_output_manager_v1` (v3) — output names and logical layout geometry
+- `wp_viewporter` (v1) — surface cropping and scaling
+- `wp_fractional_scale_manager_v1` (v1) — fractional HiDPI scaling
+- `wp_single_pixel_buffer_manager_v1` (v1) — solid-color buffers
+- `wp_alpha_modifier_v1` (v1) — per-surface opacity multiplier
+- `wp_presentation` (v2) — frame presentation timing feedback (GLES2 & pixman)
+- `zwp_linux_dmabuf_v1` (v4) & `wp_linux_drm_syncobj_manager_v1` (v1, when DRM
+  timeline sync is supported by renderer and backend)
+- `zxdg_decoration_manager_v1` (v1) — responds `server_side` to prevent
+  double titlebars
+- `wp_cursor_shape_manager_v1` (v2) — theme cursor shape requests
+- `zwlr_output_manager_v1` (v4) — `wlr-randr` / `kanshi` output configuration
+  (`apply` & `test`)
+- `zwlr_output_power_manager_v1` (v1) — DPMS output power control
+- `zwlr_gamma_control_manager_v1` (v1) — `wlsunset` / `gammastep` color temperature
+
+### Desktop Shell, Taskbars, Capture & Lock Screen
+- `zwlr_foreign_toplevel_manager_v1` (v3) — window list sync, title/app_id/focus
+  updates, `request_activate` (with workspace switch) and `request_close`
+- `ext_foreign_toplevel_list_v1` (v1) — modern read-only toplevel enumeration
+- `ext_workspace_manager_v1` (v1) — bidirectional sync for workspaces `1..9`
+- `xdg_activation_v1` (v1) — cross-client surface activation and focus
+- `zwlr_screencopy_manager_v1` (v3) — `grim` and shell preview capture
+- `ext_image_copy_capture_manager_v1` (v1),
+  `ext_output_image_capture_source_manager_v1` (v1), and
+  `ext_foreign_toplevel_image_capture_source_manager_v1` (v1)
+- `zwlr_export_dmabuf_manager_v1` (v1) — DMA-BUF frame export
+- `ext_session_lock_manager_v1` (v1) — `swaylock` / `hyprlock` / Noctalia lock
+  screen with isolated input/rendering (GLES2 & pixman) and focus restoration
+
+### Clipboard, Idle, Input & Modern XDG Extensions
+- `zwp_primary_selection_device_manager_v1` (v1) — middle-click paste
+- `zwlr_data_control_manager_v1` (v2) & `ext_data_control_manager_v1` (v1) —
+  `wl-copy` / `wl-paste` / `cliphist`
+- `ext_idle_notifier_v1` (v2) & `zwp_idle_inhibit_manager_v1` (v1) — input
+  activity notifications and per-surface idle inhibition
+- `zwp_relative_pointer_manager_v1` (v1) & `zwp_pointer_constraints_v1` (v1) —
+  relative pointer motion, pointer locking with cursor hint, and region
+  confinement
+- `zwp_pointer_gestures_v1` (v3) — touchpad swipe, pinch and hold gestures
+- `zwp_keyboard_shortcuts_inhibit_manager_v1` (v1) — VM/remote-desktop shortcut
+  passthrough
+- `wp_content_type_manager_v1` (v1), `xdg_wm_dialog_v1` (v1),
+  `xdg_system_bell_v1` (v1), `xdg_toplevel_icon_manager_v1` (v1),
+  `xdg_toplevel_tag_manager_v1` (v1), `zxdg_exporter_v1`/`v2`,
+  `zxdg_importer_v1`/`v2`
+
 ## Source layout
 
 ```
@@ -513,7 +575,8 @@ src/layout/            Rect/WindowInfo types, master/dwindle, Lua layout dispatc
 src/config.zig         config model, style/color parsers, layout registry
 src/script/            ScriptEngine abstraction, LuaJIT backend, hot-reload runtime
 src/render/            GLES2 renderer and shader sources
-src/tests.zig          unit tests (config, layouts, animations, layer zones, IPC)
+src/protocols/         Wayland protocol extensions (display, shell, session lock, input)
+src/tests.zig          unit tests (config, layouts, animations, layer zones, IPC, protocols)
 ```
 
 ## Shutdown

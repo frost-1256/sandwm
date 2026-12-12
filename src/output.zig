@@ -118,6 +118,7 @@ pub fn handleNewOutput(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c
     // New output area: place layer surfaces, then recompute tiles for the
     // active workspace inside the resulting usable area.
     server.arrangeLayers();
+    server.protocols.onOutputAdded(wlr_output);
 }
 
 fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -141,6 +142,8 @@ fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
                 server.output_layout,
                 server.windows_tree,
                 server.layer_surfaces.items,
+                server.isLocked(),
+                server.protocols.lockSurfaces(),
                 server.workspaces.active,
                 server.focused,
                 server.runtime.config.style,
@@ -193,7 +196,10 @@ fn handleCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void 
 
     output.last_width = width;
     output.last_height = height;
-    if (width > 0 and height > 0) output.server.arrangeLayers();
+    if (width > 0 and height > 0) {
+        output.server.arrangeLayers();
+        output.server.protocols.onOutputLayoutChanged();
+    }
 }
 
 fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -222,6 +228,7 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
         gles2.removeOutput(output.wlr_output);
     }
 
+    server.protocols.onOutputRemoved(output.wlr_output);
     server.gpa.destroy(output);
     server.arrange();
 }

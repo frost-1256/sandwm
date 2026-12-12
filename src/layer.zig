@@ -18,6 +18,7 @@ const c = @import("c.zig").c;
 const layout_types = @import("layout/types.zig");
 const server_mod = @import("server.zig");
 const output_mod = @import("output.zig");
+const toplevel_mod = @import("toplevel.zig");
 
 const Output = output_mod.Output;
 const Rect = layout_types.Rect;
@@ -143,10 +144,14 @@ pub const Hit = struct {
 
 const LayerPopup = struct {
     server: *Server,
+    layer_surface: *LayerSurface,
     xdg_popup: *c.wlr_xdg_popup,
     xdg_surface: *c.wlr_xdg_surface,
 
+    map: c.wl_listener = undefined,
+    unmap: c.wl_listener = undefined,
     commit: c.wl_listener = undefined,
+    reposition: c.wl_listener = undefined,
     destroy: c.wl_listener = undefined,
 };
 
@@ -362,8 +367,9 @@ fn handleMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     server.arrange();
 
     if (ls.wantsKeyboardOnMap()) {
-        server.focusLayerSurface(ls);
+        server.focusLayerSurface(ls, null);
     }
+    server.protocols.refreshIdleInhibited();
     server.scheduleAllOutputFrames();
 }
 
@@ -380,6 +386,7 @@ fn handleUnmap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     }
     arrangeOutput(server, ls.output, false);
     server.arrange();
+    server.protocols.refreshIdleInhibited();
     server.scheduleAllOutputFrames();
 }
 
@@ -398,7 +405,7 @@ fn handleCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void 
     server.arrange();
 
     if (server.focused_layer == null and ls.mapped and ls.wantsKeyboardOnMap()) {
-        server.focusLayerSurface(ls);
+        server.focusLayerSurface(ls, null);
     }
 }
 
@@ -426,6 +433,7 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
 
     const output = ls.output;
     server.gpa.destroy(ls);
+    server.protocols.refreshIdleInhibited();
 
     if (!server.shutting_down and !output.destroying) {
         arrangeOutput(server, output, false);
@@ -448,20 +456,65 @@ fn handleNewPopup(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) voi
     const popup = server.gpa.create(LayerPopup) catch return;
     popup.* = .{
         .server = server,
+        .layer_surface = ls,
         .xdg_popup = xdg_popup,
         .xdg_surface = xdg_surface,
     };
 
+    popup.map.notify = handlePopupMap;
+    c.wl_signal_add(&xdg_surface.surface.*.events.map, &popup.map);
+    popup.unmap.notify = handlePopupUnmap;
+    c.wl_signal_add(&xdg_surface.surface.*.events.unmap, &popup.unmap);
     popup.commit.notify = handlePopupCommit;
     c.wl_signal_add(&xdg_surface.surface.*.events.commit, &popup.commit);
+    popup.reposition.notify = handlePopupReposition;
+    c.wl_signal_add(&xdg_popup.events.reposition, &popup.reposition);
     popup.destroy.notify = handlePopupDestroy;
     c.wl_signal_add(&xdg_popup.events.destroy, &popup.destroy);
+}
+
+fn handlePopupMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const popup: *LayerPopup = @fieldParentPtr("map", listener.?);
+    const server = popup.server;
+    if (server.shutting_down or server.isLocked()) return;
+
+    if (popup.xdg_popup.seat != null or popup.layer_surface.acceptsKeyboard()) {
+        server.focusLayerPopup(popup.layer_surface, popup.xdg_surface.surface);
+    }
+    server.scheduleAllOutputFrames();
+}
+
+fn handlePopupUnmap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const popup: *LayerPopup = @fieldParentPtr("unmap", listener.?);
+    const server = popup.server;
+    if (server.shutting_down or server.isLocked()) return;
+
+    if (server.seat.keyboard_state.focused_surface == popup.xdg_surface.surface) {
+        if (popup.layer_surface.mapped and popup.layer_surface.acceptsKeyboard()) {
+            server.focusLayerSurface(popup.layer_surface, null);
+        } else {
+            server.restoreFocusFromLayer();
+        }
+    }
+    server.scheduleAllOutputFrames();
 }
 
 fn handlePopupCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     _ = data;
     const popup: *LayerPopup = @fieldParentPtr("commit", listener.?);
     if (popup.xdg_surface.initial_commit) {
+        toplevel_mod.unconstrainPopup(popup.server, popup.xdg_popup);
+        _ = c.wlr_xdg_surface_schedule_configure(popup.xdg_surface);
+    }
+}
+
+fn handlePopupReposition(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const popup: *LayerPopup = @fieldParentPtr("reposition", listener.?);
+    toplevel_mod.unconstrainPopup(popup.server, popup.xdg_popup);
+    if (popup.xdg_surface.initialized) {
         _ = c.wlr_xdg_surface_schedule_configure(popup.xdg_surface);
     }
 }
@@ -471,7 +524,10 @@ fn handlePopupDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c)
     const popup: *LayerPopup = @fieldParentPtr("destroy", listener.?);
     const server = popup.server;
 
+    c.wl_list_remove(&popup.map.link);
+    c.wl_list_remove(&popup.unmap.link);
     c.wl_list_remove(&popup.commit.link);
+    c.wl_list_remove(&popup.reposition.link);
     c.wl_list_remove(&popup.destroy.link);
     server.gpa.destroy(popup);
 }

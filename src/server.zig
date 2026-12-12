@@ -15,6 +15,7 @@ const ipc_mod = @import("ipc.zig");
 const layer_mod = @import("layer.zig");
 const layout_mod = @import("layout/engine.zig");
 const luajit_mod = @import("script/luajit.zig");
+const protocols_mod = @import("protocols.zig");
 const runtime_mod = @import("script/runtime.zig");
 const watcher_mod = @import("watcher.zig");
 const workspace_mod = @import("workspace.zig");
@@ -106,6 +107,7 @@ pub const Server = struct {
     watcher: ?*Watcher = null,
     ipc: ?*ipc_mod.IpcServer = null,
     gles2: ?*gles2_mod.Gles2Renderer = null,
+    protocols: protocols_mod.ProtocolManager = .{},
     animator: animation.Engine = .{},
     sigint_source: ?*c.wl_event_source = null,
     sigterm_source: ?*c.wl_event_source = null,
@@ -165,7 +167,7 @@ pub const Server = struct {
         self.wlr_allocator = allocator;
         errdefer c.wlr_allocator_destroy(self.wlr_allocator);
 
-        const compositor = c.wlr_compositor_create(self.display, 5, self.renderer);
+        const compositor = c.wlr_compositor_create(self.display, 6, self.renderer);
         if (compositor == null) return error.CompositorCreateFailed;
         self.compositor = compositor;
 
@@ -213,12 +215,12 @@ pub const Server = struct {
         self.layer_trees[layer_mod.LAYER_OVERLAY] = overlay_tree;
 
         // xdg-shell is the standard protocol for application windows.
-        const xdg_shell = c.wlr_xdg_shell_create(self.display, 3);
+        const xdg_shell = c.wlr_xdg_shell_create(self.display, 7);
         if (xdg_shell == null) return error.XdgShellCreateFailed;
         self.xdg_shell = xdg_shell;
 
         // wlr-layer-shell (waybar, swaybg, fuzzel, notifications, ...).
-        const layer_shell = c.wlr_layer_shell_v1_create(self.display, 4);
+        const layer_shell = c.wlr_layer_shell_v1_create(self.display, 5);
         if (layer_shell == null) return error.LayerShellCreateFailed;
         self.layer_shell = layer_shell;
 
@@ -277,6 +279,9 @@ pub const Server = struct {
         );
         errdefer if (self.applied_default_layout) |name| gpa.free(name);
         self.runtime.setApplyCallback(self, handleConfigApplied);
+
+        try self.protocols.init(self);
+        errdefer self.protocols.deinit();
 
         const socket = c.wl_display_add_socket_auto(self.display);
         if (socket == null) return error.WaylandSocketCreateFailed;
@@ -434,6 +439,8 @@ pub const Server = struct {
         c.wl_list_remove(&self.request_set_cursor.link);
         c.wl_list_remove(&self.request_set_selection.link);
 
+        self.protocols.deinit();
+
         if (self.watcher) |w| w.deinit();
         if (self.ipc) |ipc| {
             ipc.deinit();
@@ -471,9 +478,14 @@ pub const Server = struct {
         self.gpa.destroy(self);
     }
 
+    pub fn isLocked(self: *const Server) bool {
+        return self.protocols.isLocked();
+    }
+
     /// Give keyboard focus to `toplevel`, raise it in the scene graph and
     /// remember it for workspace focus restoration.
     pub fn focusToplevel(self: *Server, maybe_toplevel: ?*toplevel.Toplevel) void {
+        if (self.isLocked()) return;
         const t = maybe_toplevel orelse return;
         if (!t.mapped) return;
         if (t.workspace != self.workspaces.active) return;
@@ -500,6 +512,7 @@ pub const Server = struct {
         self.notifyKeyboardEnter(t.xdg_surface.surface);
         self.focused = t;
         self.workspaces.get(t.workspace).focus_id = t.id;
+        self.protocols.onToplevelFocusChanged(prev_focused, t);
         self.runtime.fireHook(.window_focus, t.id);
 
         const now_ns = animation.monotonicNowNs();
@@ -515,7 +528,8 @@ pub const Server = struct {
         self.scheduleAllOutputFrames();
     }
 
-    fn notifyKeyboardEnter(self: *Server, surface: *c.wlr_surface) void {
+    pub fn notifyKeyboardEnter(self: *Server, surface: *c.wlr_surface) void {
+        self.protocols.onKeyboardFocusChanged(surface);
         const keyboard = c.wlr_seat_get_keyboard(self.seat);
         if (keyboard == null) return;
         const kb: *c.wlr_keyboard = @ptrCast(keyboard);
@@ -531,13 +545,20 @@ pub const Server = struct {
     /// Gives keyboard focus to a layer surface (EXCLUSIVE on map, ON_DEMAND on
     /// click). The previously focused toplevel stays in `self.focused` so
     /// `restoreFocusFromLayer()` can bring it back when the launcher closes.
-    pub fn focusLayerSurface(self: *Server, ls: *layer_mod.LayerSurface) void {
-        if (self.shutting_down or !ls.mapped) return;
-        if (self.focused_layer == ls) return;
+    pub fn focusLayerSurface(self: *Server, ls: *layer_mod.LayerSurface, target_surface: ?*c.wlr_surface) void {
+        if (self.shutting_down or self.isLocked() or !ls.mapped) return;
+        const surface = target_surface orelse ls.wlr_layer_surface.surface;
+        if (self.focused_layer == ls and self.seat.keyboard_state.focused_surface == surface) return;
 
         self.focused_layer = ls;
-        self.notifyKeyboardEnter(ls.wlr_layer_surface.surface);
+        self.notifyKeyboardEnter(surface);
         log(c.WLR_INFO, "sandwm: keyboard focus -> layer surface namespace={s}", .{ls.namespace()});
+    }
+
+    pub fn focusLayerPopup(self: *Server, ls: *layer_mod.LayerSurface, popup_surface: *c.wlr_surface) void {
+        if (self.shutting_down or self.isLocked()) return;
+        self.focused_layer = ls;
+        self.notifyKeyboardEnter(popup_surface);
     }
 
     /// Called when the focused layer surface unmaps/destroys. Keyboard focus
@@ -545,7 +566,7 @@ pub const Server = struct {
     /// focused window) as if the launcher had never existed.
     pub fn restoreFocusFromLayer(self: *Server) void {
         self.focused_layer = null;
-        if (self.shutting_down) return;
+        if (self.shutting_down or self.isLocked()) return;
 
         if (self.focused) |t| {
             if (t.mapped and t.workspace == self.workspaces.active) {
@@ -568,6 +589,8 @@ pub const Server = struct {
         }
         self.focused = null;
         self.focused_layer = null;
+        self.protocols.onToplevelFocusChanged(prev_focused, null);
+        self.protocols.onKeyboardFocusChanged(null);
         c.wlr_seat_keyboard_clear_focus(self.seat);
         if (prev_focused) |prev| {
             const now_ns = animation.monotonicNowNs();
@@ -581,7 +604,7 @@ pub const Server = struct {
     /// Restore focus inside the active workspace after a window or workspace
     /// disappeared: last focused window first, then tiling order.
     pub fn ensureFocus(self: *Server) void {
-        if (self.shutting_down) return;
+        if (self.shutting_down or self.isLocked()) return;
         if (self.focused != null) return;
         if (self.focused_layer != null) return;
 
@@ -823,6 +846,7 @@ pub const Server = struct {
             });
             c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
             _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, rect.width, rect.height);
+            self.protocols.syncToplevelOutput(t);
         }
         self.scheduleAllOutputFrames();
     }
@@ -865,6 +889,7 @@ pub const Server = struct {
         self.arrange();
         self.ensureFocus();
         if (self.focused) |t| c.wlr_scene_node_raise_to_top(&t.scene_tree.node);
+        self.protocols.onWorkspaceSwitched(target);
         self.scheduleAllOutputFrames();
     }
 
@@ -891,6 +916,7 @@ pub const Server = struct {
         self.clearFocus();
         self.arrange();
         self.ensureFocus();
+        self.protocols.refreshIdleInhibited();
         self.scheduleAllOutputFrames();
     }
 

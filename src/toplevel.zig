@@ -3,7 +3,9 @@
 const std = @import("std");
 const c = @import("c.zig").c;
 const animation = @import("animation.zig");
+const layer_mod = @import("layer.zig");
 const layout_types = @import("layout/types.zig");
+const protocols_mod = @import("protocols.zig");
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
 const log = server_mod.log;
@@ -27,6 +29,7 @@ pub const Toplevel = struct {
     /// Per-window geometry & opacity animation state.
     anim: animation.WindowAnim = .{},
     mapped_once: bool = false,
+    foreign: protocols_mod.ForeignToplevel = .{},
 
     map: c.wl_listener = undefined,
     unmap: c.wl_listener = undefined,
@@ -36,6 +39,8 @@ pub const Toplevel = struct {
     request_resize: c.wl_listener = undefined,
     request_maximize: c.wl_listener = undefined,
     request_fullscreen: c.wl_listener = undefined,
+    set_title: c.wl_listener = undefined,
+    set_app_id: c.wl_listener = undefined,
 
     pub fn desiredOpacity(self: *const Toplevel) f32 {
         const style = self.server.runtime.config.style;
@@ -56,6 +61,7 @@ pub const Popup = struct {
     xdg_surface: *c.wlr_xdg_surface,
 
     commit: c.wl_listener = undefined,
+    reposition: c.wl_listener = undefined,
     destroy: c.wl_listener = undefined,
 };
 
@@ -123,6 +129,10 @@ pub fn handleNewToplevel(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(
     c.wl_signal_add(&toplevel.xdg_toplevel.events.request_maximize, &toplevel.request_maximize);
     toplevel.request_fullscreen.notify = handleRequestFullscreen;
     c.wl_signal_add(&toplevel.xdg_toplevel.events.request_fullscreen, &toplevel.request_fullscreen);
+    toplevel.set_title.notify = handleSetTitle;
+    c.wl_signal_add(&toplevel.xdg_toplevel.events.set_title, &toplevel.set_title);
+    toplevel.set_app_id.notify = handleSetAppId;
+    c.wl_signal_add(&toplevel.xdg_toplevel.events.set_app_id, &toplevel.set_app_id);
 
     log(c.WLR_INFO, "sandwm: new toplevel", .{});
 }
@@ -175,8 +185,58 @@ pub fn handleNewPopup(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c)
     popup.commit.notify = handlePopupCommit;
     const popup_surface: *c.wlr_surface = @ptrCast(popup.xdg_surface.surface);
     c.wl_signal_add(&popup_surface.events.commit, &popup.commit);
+    popup.reposition.notify = handlePopupReposition;
+    c.wl_signal_add(&popup.xdg_popup.events.reposition, &popup.reposition);
     popup.destroy.notify = handlePopupDestroy;
     c.wl_signal_add(&popup.xdg_popup.events.destroy, &popup.destroy);
+}
+
+/// Unconstrains an xdg_popup against the output containing its root parent
+/// (either an xdg_toplevel or a wlr_layer_surface_v1).
+pub fn unconstrainPopup(server: *Server, xdg_popup: *c.wlr_xdg_popup) void {
+    var parent_surface = xdg_popup.parent orelse return;
+    while (c.wlr_xdg_popup_try_from_wlr_surface(parent_surface)) |parent_popup| {
+        parent_surface = parent_popup.*.parent orelse return;
+    }
+
+    var root_x: i32 = 0;
+    var root_y: i32 = 0;
+    var wlr_out: ?*c.wlr_output = null;
+
+    if (c.wlr_xdg_toplevel_try_from_wlr_surface(parent_surface)) |xdg_toplevel| {
+        for (server.toplevels.items) |t| {
+            if (t.xdg_toplevel == xdg_toplevel) {
+                root_x = t.scene_tree.node.x;
+                root_y = t.scene_tree.node.y;
+                const cx: f64 = @floatFromInt(root_x + @divTrunc(@max(t.target_geo.width, 1), 2));
+                const cy: f64 = @floatFromInt(root_y + @divTrunc(@max(t.target_geo.height, 1), 2));
+                wlr_out = c.wlr_output_layout_output_at(server.output_layout, cx, cy);
+                break;
+            }
+        }
+    } else if (c.wlr_layer_surface_v1_try_from_wlr_surface(parent_surface)) |layer_surface| {
+        for (server.layer_surfaces.items) |ls| {
+            if (ls.wlr_layer_surface == layer_surface) {
+                root_x = ls.scene_layer.tree.*.node.x;
+                root_y = ls.scene_layer.tree.*.node.y;
+                wlr_out = ls.output.wlr_output;
+                break;
+            }
+        }
+    }
+
+    if (wlr_out == null and server.outputs.items.len > 0) {
+        wlr_out = server.outputs.items[0].wlr_output;
+    }
+    const output = wlr_out orelse return;
+
+    var out_box: c.wlr_box = undefined;
+    c.wlr_output_layout_get_box(server.output_layout, output, &out_box);
+    if (c.wlr_box_empty(&out_box)) return;
+
+    out_box.x -= root_x;
+    out_box.y -= root_y;
+    c.wlr_xdg_popup_unconstrain_from_box(xdg_popup, &out_box);
 }
 
 /// Return the toplevel under the given layout coordinates together with the
@@ -198,19 +258,21 @@ pub fn hitTest(server: *Server, lx: f64, ly: f64) ?Hit {
     if (scene_surface_c == null) return null;
     const scene_surface: *c.wlr_scene_surface = @ptrCast(scene_surface_c);
 
-    // Walk up the scene tree until we find the node whose data field points at
-    // one of our Toplevel structs. Popup trees intentionally have no data so
-    // they resolve to their parent toplevel.
+    // Walk up the scene tree until we reach the direct child of `windows_tree`
+    // whose data field points at one of our Toplevel structs.
     var tree_ptr = node.parent;
     while (tree_ptr != null) {
         const tree: *c.wlr_scene_tree = @ptrCast(tree_ptr);
-        if (tree.node.data) |data| {
-            return .{
-                .toplevel = @ptrCast(@alignCast(data)),
-                .surface = @ptrCast(scene_surface.surface),
-                .sx = sx,
-                .sy = sy,
-            };
+        if (tree.node.parent == server.windows_tree) {
+            if (tree.node.data) |data| {
+                return .{
+                    .toplevel = @ptrCast(@alignCast(data)),
+                    .surface = @ptrCast(scene_surface.surface),
+                    .sx = sx,
+                    .sy = sy,
+                };
+            }
+            return null;
         }
         tree_ptr = tree.node.parent;
     }
@@ -258,6 +320,7 @@ fn handleMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
 
     server.runtime.fireHook(.window_open, toplevel.id);
     server.arrange();
+    server.protocols.onToplevelMap(toplevel);
     server.focusToplevel(toplevel);
 }
 
@@ -270,6 +333,7 @@ fn handleUnmap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     }
     toplevel.anim.initialized = false;
     toplevel.anim.active = false;
+    toplevel.server.protocols.onToplevelUnmapOrDestroy(toplevel);
     toplevel.server.forgetToplevel(toplevel);
     toplevel.server.arrange();
     toplevel.server.ensureFocus();
@@ -283,6 +347,7 @@ fn handleCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void 
         // The window is not mapped yet and therefore not part of the layout;
         // let the client pick an initial size. arrange() runs on map and
         // configures the tile geometry from then on.
+        toplevel.server.protocols.applyInitialDecoration(toplevel.xdg_toplevel);
         _ = c.wlr_xdg_toplevel_set_size(toplevel.xdg_toplevel, 0, 0);
     }
 }
@@ -305,7 +370,10 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
     c.wl_list_remove(&toplevel.request_resize.link);
     c.wl_list_remove(&toplevel.request_maximize.link);
     c.wl_list_remove(&toplevel.request_fullscreen.link);
+    c.wl_list_remove(&toplevel.set_title.link);
+    c.wl_list_remove(&toplevel.set_app_id.link);
 
+    server.protocols.onToplevelUnmapOrDestroy(toplevel);
     server.forgetToplevel(toplevel);
     server.removeToplevelRecord(toplevel);
     server.gpa.destroy(toplevel);
@@ -343,10 +411,32 @@ fn handleRequestFullscreen(listener: ?*c.wl_listener, data: ?*anyopaque) callcon
     }
 }
 
+fn handleSetTitle(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const toplevel: *Toplevel = @fieldParentPtr("set_title", listener.?);
+    toplevel.server.protocols.onToplevelMetaChanged(toplevel);
+}
+
+fn handleSetAppId(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const toplevel: *Toplevel = @fieldParentPtr("set_app_id", listener.?);
+    toplevel.server.protocols.onToplevelMetaChanged(toplevel);
+}
+
 fn handlePopupCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     _ = data;
     const popup: *Popup = @fieldParentPtr("commit", listener.?);
     if (popup.xdg_surface.initial_commit) {
+        unconstrainPopup(popup.server, popup.xdg_popup);
+        _ = c.wlr_xdg_surface_schedule_configure(popup.xdg_surface);
+    }
+}
+
+fn handlePopupReposition(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const popup: *Popup = @fieldParentPtr("reposition", listener.?);
+    unconstrainPopup(popup.server, popup.xdg_popup);
+    if (popup.xdg_surface.initialized) {
         _ = c.wlr_xdg_surface_schedule_configure(popup.xdg_surface);
     }
 }
@@ -357,6 +447,7 @@ fn handlePopupDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c)
     const server = popup.server;
 
     c.wl_list_remove(&popup.commit.link);
+    c.wl_list_remove(&popup.reposition.link);
     c.wl_list_remove(&popup.destroy.link);
     server.gpa.destroy(popup);
 }

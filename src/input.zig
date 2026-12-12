@@ -108,6 +108,7 @@ fn updateCapabilities(server: *Server) void {
 fn handleKeyboardModifiers(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     _ = data;
     const keyboard: *Keyboard = @fieldParentPtr("modifiers", listener.?);
+    keyboard.server.protocols.notifyIdleActivity();
     c.wlr_seat_set_keyboard(keyboard.server.seat, keyboard.wlr_keyboard);
     c.wlr_seat_keyboard_notify_modifiers(
         keyboard.server.seat,
@@ -119,6 +120,7 @@ fn handleKeyboardKey(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) 
     const keyboard: *Keyboard = @fieldParentPtr("key", listener.?);
     const event: *c.wlr_keyboard_key_event = @ptrCast(@alignCast(data.?));
     const server = keyboard.server;
+    server.protocols.notifyIdleActivity();
 
     // libinput keycodes are offset by 8 relative to xkbcommon keycodes.
     const keycode: u32 = event.keycode + 8;
@@ -133,7 +135,7 @@ fn handleKeyboardKey(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) 
     const modifiers = c.wlr_keyboard_get_modifiers(keyboard.wlr_keyboard);
     const active_mods = modifiers & config_mod.MODIFIER_MASK;
     const pressed = event.state == @as(c_uint, @intCast(c.WL_KEYBOARD_KEY_STATE_PRESSED));
-    if (pressed and sym_count > 0) {
+    if (pressed and sym_count > 0 and !server.isLocked() and !server.protocols.isShortcutsInhibited()) {
         const count: usize = @intCast(sym_count);
         handled = dispatchKeybinding(
             server,
@@ -243,7 +245,22 @@ pub fn handleCursorMotion(listener: ?*c.wl_listener, data: ?*anyopaque) callconv
     const server: *Server = @fieldParentPtr("cursor_motion", listener.?);
     const event: *c.wlr_pointer_motion_event = @ptrCast(@alignCast(data.?));
     const pointer: *c.wlr_pointer = @ptrCast(event.pointer);
-    c.wlr_cursor_move(server.cursor, &pointer.base, event.delta_x, event.delta_y);
+    server.protocols.notifyIdleActivity();
+    server.protocols.sendRelativeMotion(
+        event.time_msec,
+        event.delta_x,
+        event.delta_y,
+        event.unaccel_dx,
+        event.unaccel_dy,
+    );
+
+    var dx = event.delta_x;
+    var dy = event.delta_y;
+    if (!server.isLocked()) {
+        if (!server.protocols.filterPointerMotion(&dx, &dy)) return;
+    }
+
+    c.wlr_cursor_move(server.cursor, &pointer.base, dx, dy);
     processCursorMotion(server, event.time_msec);
 }
 
@@ -251,6 +268,8 @@ pub fn handleCursorMotionAbsolute(listener: ?*c.wl_listener, data: ?*anyopaque) 
     const server: *Server = @fieldParentPtr("cursor_motion_absolute", listener.?);
     const event: *c.wlr_pointer_motion_absolute_event = @ptrCast(@alignCast(data.?));
     const pointer: *c.wlr_pointer = @ptrCast(event.pointer);
+    server.protocols.notifyIdleActivity();
+    if (!server.isLocked() and server.protocols.isPointerLocked()) return;
     c.wlr_cursor_warp_absolute(server.cursor, &pointer.base, event.x, event.y);
     processCursorMotion(server, event.time_msec);
 }
@@ -258,6 +277,7 @@ pub fn handleCursorMotionAbsolute(listener: ?*c.wl_listener, data: ?*anyopaque) 
 pub fn handleCursorButton(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     const server: *Server = @fieldParentPtr("cursor_button", listener.?);
     const event: *c.wlr_pointer_button_event = @ptrCast(@alignCast(data.?));
+    server.protocols.notifyIdleActivity();
 
     _ = c.wlr_seat_pointer_notify_button(
         server.seat,
@@ -266,12 +286,24 @@ pub fn handleCursorButton(listener: ?*c.wl_listener, data: ?*anyopaque) callconv
         event.state,
     );
 
+    if (server.isLocked()) {
+        if (event.state == @as(c_uint, @intCast(c.WL_POINTER_BUTTON_STATE_PRESSED))) {
+            if (server.protocols.lockHitTest(server.cursor.x, server.cursor.y)) |hit| {
+                server.notifyKeyboardEnter(hit.lock_surface.wlr_lock_surface.surface);
+            }
+        }
+        return;
+    }
+
     if (event.state == @as(c_uint, @intCast(c.WL_POINTER_BUTTON_STATE_PRESSED))) {
         // Layer surfaces are on top of windows; ON_DEMAND/EXCLUSIVE surfaces
         // take keyboard focus when clicked (fuzzel, menus, ...).
         if (layer_mod.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
+            const is_popup = c.wlr_xdg_popup_try_from_wlr_surface(hit.surface) != null;
             if (hit.layer_surface.acceptsKeyboard()) {
-                server.focusLayerSurface(hit.layer_surface);
+                server.focusLayerSurface(hit.layer_surface, if (is_popup) hit.surface else null);
+            } else if (is_popup) {
+                server.focusLayerPopup(hit.layer_surface, hit.surface);
             }
         } else if (toplevel.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
             server.focusToplevel(hit.toplevel);
@@ -284,6 +316,7 @@ pub fn handleCursorButton(listener: ?*c.wl_listener, data: ?*anyopaque) callconv
 pub fn handleCursorAxis(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     const server: *Server = @fieldParentPtr("cursor_axis", listener.?);
     const event: *c.wlr_pointer_axis_event = @ptrCast(@alignCast(data.?));
+    server.protocols.notifyIdleActivity();
     c.wlr_seat_pointer_notify_axis(
         server.seat,
         event.time_msec,
@@ -342,18 +375,34 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
         .passthrough => {},
     }
 
+    if (server.isLocked()) {
+        if (server.protocols.lockHitTest(server.cursor.x, server.cursor.y)) |hit| {
+            c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
+            c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
+            server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
+        } else {
+            c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
+            c.wlr_seat_pointer_clear_focus(server.seat);
+            server.protocols.onPointerFocusChanged(null, 0, 0);
+        }
+        return;
+    }
+
     if (layer_mod.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
         c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
         c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
+        server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
         return;
     }
 
     if (toplevel.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
         c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
         c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
+        server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
     } else {
         c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
         c.wlr_seat_pointer_clear_focus(server.seat);
+        server.protocols.onPointerFocusChanged(null, 0, 0);
     }
 }
 

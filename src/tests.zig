@@ -13,6 +13,7 @@ const layout_mod = @import("layout/engine.zig");
 const dwindle_mod = @import("layout/dwindle.zig");
 const master_mod = @import("layout/master.zig");
 const luajit_mod = @import("script/luajit.zig");
+const protocols_mod = @import("protocols.zig");
 const runtime_mod = @import("script/runtime.zig");
 const shaders = @import("render/shaders.zig");
 const workspace_mod = @import("workspace.zig");
@@ -1694,4 +1695,72 @@ test "15. LuaJIT evalLua evaluates expressions, side effects, and errors" {
         },
         .err => return error.TestUnexpectedResult,
     }
+}
+
+test "16a. ProtocolManager defaults and uninitialized deinit are safe" {
+    var pm = protocols_mod.ProtocolManager{};
+    try std.testing.expect(!pm.initialized);
+    try std.testing.expect(!pm.isLocked());
+    try std.testing.expect(!pm.isPointerLocked());
+    try std.testing.expect(!pm.isShortcutsInhibited());
+    try std.testing.expect(pm.lockHitTest(10.0, 20.0) == null);
+    try std.testing.expectEqual(@as(usize, 0), pm.lockSurfaces().len);
+    pm.notifyIdleActivity();
+    pm.onWorkspaceSwitched(2);
+    pm.deinit();
+    try std.testing.expect(!pm.initialized);
+}
+
+test "16b. Phase 6 Wayland protocol globals bind cleanly to wl_display" {
+    const display = c.wl_display_create() orelse return error.TestUnexpectedResult;
+    defer c.wl_display_destroy(display);
+
+    const layout = c.wlr_output_layout_create(display) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(c.wlr_xdg_output_manager_v1_create(display, layout) != null);
+    try std.testing.expect(c.wlr_viewporter_create(display) != null);
+    try std.testing.expect(c.wlr_fractional_scale_manager_v1_create(display, 1) != null);
+    try std.testing.expect(c.wlr_single_pixel_buffer_manager_v1_create(display) != null);
+    try std.testing.expect(c.wlr_alpha_modifier_v1_create(display) != null);
+    try std.testing.expect(c.wlr_fixes_create(display, 1) != null);
+    try std.testing.expect(c.wlr_xdg_decoration_manager_v1_create(display) != null);
+
+    try std.testing.expect(c.wlr_cursor_shape_manager_v1_create(display, 2) != null);
+    const pointer_name = c.wlr_cursor_shape_v1_name(c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+    try std.testing.expectEqualStrings("pointer", std.mem.span(pointer_name));
+
+    try std.testing.expect(c.wlr_output_manager_v1_create(display) != null);
+    try std.testing.expect(c.wlr_output_power_manager_v1_create(display) != null);
+    try std.testing.expect(c.wlr_gamma_control_manager_v1_create(display) != null);
+
+    try std.testing.expect(c.wlr_foreign_toplevel_manager_v1_create(display) != null);
+    try std.testing.expect(c.wlr_ext_foreign_toplevel_list_v1_create(display, 1) != null);
+
+    const ws_mgr = c.wlr_ext_workspace_manager_v1_create(display, 1) orelse return error.TestUnexpectedResult;
+    const ws_group = c.wlr_ext_workspace_group_handle_v1_create(ws_mgr, 0) orelse return error.TestUnexpectedResult;
+    const ws_1 = c.wlr_ext_workspace_handle_v1_create(
+        ws_mgr,
+        "1",
+        c.EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE,
+    ) orelse return error.TestUnexpectedResult;
+    c.wlr_ext_workspace_handle_v1_set_group(ws_1, ws_group);
+    c.wlr_ext_workspace_handle_v1_set_active(ws_1, true);
+    try std.testing.expect((ws_1.*.state & c.EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE) != 0);
+
+    try std.testing.expect(c.wlr_xdg_activation_v1_create(display) != null);
+    try std.testing.expect(c.wlr_screencopy_manager_v1_create(display) != null);
+    try std.testing.expect(c.wlr_ext_image_copy_capture_manager_v1_create(display, 1) != null);
+    try std.testing.expect(c.wlr_ext_output_image_capture_source_manager_v1_create(display, 1) != null);
+    try std.testing.expect(c.wlr_ext_foreign_toplevel_image_capture_source_manager_v1_create(display, 1) != null);
+    try std.testing.expect(c.wlr_export_dmabuf_manager_v1_create(display) != null);
+    try std.testing.expect(c.wlr_session_lock_manager_v1_create(display) != null);
+
+    try std.testing.expect(c.wlr_primary_selection_v1_device_manager_create(display) != null);
+    try std.testing.expect(c.wlr_data_control_manager_v1_create(display) != null);
+    try std.testing.expect(c.wlr_ext_data_control_manager_v1_create(display, 1) != null);
+    try std.testing.expect(c.wlr_idle_notifier_v1_create(display) != null);
+    try std.testing.expect(c.wlr_idle_inhibit_v1_create(display) != null);
+    try std.testing.expect(c.wlr_relative_pointer_manager_v1_create(display) != null);
+    try std.testing.expect(c.wlr_pointer_constraints_v1_create(display) != null);
+    try std.testing.expect(c.wlr_pointer_gestures_v1_create(display) != null);
+    try std.testing.expect(c.wlr_keyboard_shortcuts_inhibit_v1_create(display) != null);
 }

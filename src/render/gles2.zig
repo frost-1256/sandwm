@@ -11,6 +11,7 @@ const c = @import("../c.zig").c;
 const animation = @import("../animation.zig");
 const config_mod = @import("../config.zig");
 const layer_mod = @import("../layer.zig");
+const protocols_mod = @import("../protocols.zig");
 const shaders = @import("shaders.zig");
 const toplevel_mod = @import("../toplevel.zig");
 
@@ -430,6 +431,8 @@ pub const Gles2Renderer = struct {
         output_layout: *c.wlr_output_layout,
         windows_tree: *c.wlr_scene_tree,
         layers: []const *layer_mod.LayerSurface,
+        is_locked: bool,
+        lock_surfaces: []const *protocols_mod.LockSurface,
         active_workspace: u32,
         focused_toplevel: ?*Toplevel,
         style: StyleConfig,
@@ -464,6 +467,52 @@ pub const Gles2Renderer = struct {
         const proj = buildOutputProjection(eff_w, eff_h, wlr_output.transform);
         const now_ts = nsToTimespec(now_ns);
         const time_sec: f32 = @floatCast(@as(f64, @floatFromInt(now_ns)) / 1_000_000_000.0);
+
+        if (is_locked) {
+            c.glBindBuffer(c.GL_ARRAY_BUFFER, self.quad_vbo);
+            c.glEnableVertexAttribArray(0);
+            c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 0, null);
+            c.glDisable(c.GL_SCISSOR_TEST);
+            c.glDisable(c.GL_DEPTH_TEST);
+            c.glEnable(c.GL_BLEND);
+            c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
+            c.glViewport(0, 0, fb_w, fb_h);
+            c.glClearColor(0.0, 0.0, 0.0, 1.0);
+            c.glClear(c.GL_COLOR_BUFFER_BIT);
+
+            for (lock_surfaces) |ls| {
+                if (!ls.mapped) continue;
+                if (ls.wlr_lock_surface.output != wlr_output) continue;
+                var ctx = LayerDrawCtx{
+                    .renderer = self,
+                    .wlr_output = wlr_output,
+                    .proj = &proj,
+                    .root_x = 0.0,
+                    .root_y = 0.0,
+                    .time_sec = time_sec,
+                    .now_ts = now_ts,
+                };
+                c.wlr_surface_for_each_surface(
+                    ls.wlr_lock_surface.surface,
+                    drawLayerSurfaceCallback,
+                    &ctx,
+                );
+            }
+
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
+            c.glViewport(0, 0, fb_w, fb_h);
+            c.glDisable(c.GL_SCISSOR_TEST);
+            c.glEnable(c.GL_BLEND);
+            c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+            c.glDisableVertexAttribArray(0);
+            c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
+            c.glActiveTexture(c.GL_TEXTURE0);
+            c.glBindTexture(c.GL_TEXTURE_2D, 0);
+            c.glUseProgram(0);
+            return;
+        }
 
         // Gather visible toplevels in bottom-to-top scene order.
         var visible = std.ArrayListUnmanaged(*Toplevel){};
@@ -576,6 +625,7 @@ pub const Gles2Renderer = struct {
             // 2c. Window root surface + subsurfaces + popups.
             var surface_ctx = SurfaceDrawCtx{
                 .renderer = self,
+                .wlr_output = wlr_output,
                 .proj = &proj,
                 .root_surface = t.wlr_surface,
                 .xdg_geo = t.xdg_surface.geometry,
@@ -918,6 +968,7 @@ pub const Gles2Renderer = struct {
             const node = &ls.scene_layer.tree.*.node;
             var ctx = LayerDrawCtx{
                 .renderer = self,
+                .wlr_output = wlr_output,
                 .proj = proj,
                 .root_x = @as(f32, @floatFromInt(node.x)) - out_x,
                 .root_y = @as(f32, @floatFromInt(node.y)) - out_y,
@@ -935,12 +986,20 @@ pub const Gles2Renderer = struct {
 
 const LayerDrawCtx = struct {
     renderer: *Gles2Renderer,
+    wlr_output: *c.wlr_output,
     proj: *const [9]f32,
     root_x: f32,
     root_y: f32,
     time_sec: f32,
     now_ts: c.timespec,
 };
+
+fn surfaceAlphaMultiplier(surface: *c.wlr_surface) f32 {
+    if (c.wlr_alpha_modifier_v1_get_surface_state(surface)) |state| {
+        return @floatCast(std.math.clamp(state.*.multiplier, 0.0, 1.0));
+    }
+    return 1.0;
+}
 
 fn drawLayerSurfaceCallback(
     surface_c: ?*c.wlr_surface,
@@ -956,6 +1015,8 @@ fn drawLayerSurfaceCallback(
     const texture_c = c.wlr_surface_get_texture(surface) orelse return;
     const texture: *c.wlr_texture = @ptrCast(texture_c);
     if (!c.wlr_texture_is_gles2(texture)) return;
+
+    c.wlr_presentation_surface_textured_on_output(surface, ctx.wlr_output);
 
     var attribs: c.wlr_gles2_texture_attribs = undefined;
     c.wlr_gles2_texture_get_attribs(texture, &attribs);
@@ -989,7 +1050,7 @@ fn drawLayerSurfaceCallback(
         tex_du,
         tex_dv,
         0.0,
-        1.0,
+        surfaceAlphaMultiplier(surface),
         null,
         0.0,
         false,
@@ -1000,6 +1061,7 @@ fn drawLayerSurfaceCallback(
 
 const SurfaceDrawCtx = struct {
     renderer: *Gles2Renderer,
+    wlr_output: *c.wlr_output,
     proj: *const [9]f32,
     root_surface: *c.wlr_surface,
     xdg_geo: c.wlr_box,
@@ -1025,6 +1087,8 @@ fn drawSurfaceCallback(
     const texture_c = c.wlr_surface_get_texture(surface) orelse return;
     const texture: *c.wlr_texture = @ptrCast(texture_c);
     if (!c.wlr_texture_is_gles2(texture)) return;
+
+    c.wlr_presentation_surface_textured_on_output(surface, ctx.wlr_output);
 
     var attribs: c.wlr_gles2_texture_attribs = undefined;
     c.wlr_gles2_texture_get_attribs(texture, &attribs);
@@ -1081,7 +1145,7 @@ fn drawSurfaceCallback(
         tex_du,
         tex_dv,
         if (is_root) ctx.radius else 0.0,
-        ctx.opacity,
+        ctx.opacity * surfaceAlphaMultiplier(surface),
         if (!is_root and !is_popup) ctx.win_rect else null,
         ctx.radius,
         is_root,
