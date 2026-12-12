@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("c.zig").c;
 const config_mod = @import("config.zig");
+const layer_mod = @import("layer.zig");
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
 const log = server_mod.log;
@@ -266,7 +267,13 @@ pub fn handleCursorButton(listener: ?*c.wl_listener, data: ?*anyopaque) callconv
     );
 
     if (event.state == @as(c_uint, @intCast(c.WL_POINTER_BUTTON_STATE_PRESSED))) {
-        if (toplevel.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
+        // Layer surfaces are on top of windows; ON_DEMAND/EXCLUSIVE surfaces
+        // take keyboard focus when clicked (fuzzel, menus, ...).
+        if (layer_mod.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
+            if (hit.layer_surface.acceptsKeyboard()) {
+                server.focusLayerSurface(hit.layer_surface);
+            }
+        } else if (toplevel.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
             server.focusToplevel(hit.toplevel);
         }
     } else {
@@ -333,6 +340,12 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
             return;
         },
         .passthrough => {},
+    }
+
+    if (layer_mod.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
+        c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
+        c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
+        return;
     }
 
     if (toplevel.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {

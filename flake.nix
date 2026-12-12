@@ -35,6 +35,7 @@
               pkgs.wayland
               pkgs.wayland-protocols
               pkgs.wayland-scanner
+              pkgs.wlr-protocols
               pkgs.pixman
               pkgs.libxkbcommon
               pkgs.libinput

@@ -7,6 +7,8 @@ const animation = @import("animation.zig");
 const config_mod = @import("config.zig");
 const engine_mod = @import("script/engine.zig");
 const gles2_mod = @import("render/gles2.zig");
+const ipc_mod = @import("ipc.zig");
+const layer_mod = @import("layer.zig");
 const layout_mod = @import("layout/engine.zig");
 const dwindle_mod = @import("layout/dwindle.zig");
 const master_mod = @import("layout/master.zig");
@@ -1166,4 +1168,530 @@ test "12. GLES2 shader sources, OES rewriting, and projection math" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.004), proj[4], 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), proj[6], 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), proj[7], 0.0001);
+}
+
+// ============================================================================
+// Phase 5: wlr-layer-shell usable areas and IPC (sandctl) dispatch
+// ============================================================================
+
+test "13a. Layer-shell exclusive_zone shrinks usable_area on every edge" {
+    const full = Rect{ .x = 0, .y = 0, .width = 1920, .height = 1080 };
+
+    // A 32px top bar (waybar default).
+    try expectRect(layer_mod.applyExclusiveZone(full, .top, 32), .{
+        .x = 0,
+        .y = 32,
+        .width = 1920,
+        .height = 1048,
+    });
+
+    // Bottom dock.
+    try expectRect(layer_mod.applyExclusiveZone(full, .bottom, 40), .{
+        .x = 0,
+        .y = 0,
+        .width = 1920,
+        .height = 1040,
+    });
+
+    // Left and right panels.
+    try expectRect(layer_mod.applyExclusiveZone(full, .left, 100), .{
+        .x = 100,
+        .y = 0,
+        .width = 1820,
+        .height = 1080,
+    });
+    try expectRect(layer_mod.applyExclusiveZone(full, .right, 50), .{
+        .x = 0,
+        .y = 0,
+        .width = 1870,
+        .height = 1080,
+    });
+
+    // Top bar + bottom dock + left panel accumulate.
+    var usable = layer_mod.applyExclusiveZone(full, .top, 32);
+    usable = layer_mod.applyExclusiveZone(usable, .bottom, 40);
+    usable = layer_mod.applyExclusiveZone(usable, .left, 20);
+    try expectRect(usable, .{
+        .x = 20,
+        .y = 32,
+        .width = 1900,
+        .height = 1008,
+    });
+
+    // Zones larger than the output clamp to zero instead of going negative.
+    try expectRect(layer_mod.applyExclusiveZone(full, .top, 5000), .{
+        .x = 0,
+        .y = 1080,
+        .width = 1920,
+        .height = 0,
+    });
+    try expectRect(layer_mod.applyExclusiveZone(full, .left, 5000), .{
+        .x = 1920,
+        .y = 0,
+        .width = 0,
+        .height = 1080,
+    });
+
+    // Non-positive zones and `.none` are no-ops.
+    try expectRect(layer_mod.applyExclusiveZone(full, .top, 0), full);
+    try expectRect(layer_mod.applyExclusiveZone(full, .top, -32), full);
+    try expectRect(layer_mod.applyExclusiveZone(full, .none, 32), full);
+}
+
+test "13b. exclusiveEdgeFor understands anchors and rejects opposite edges" {
+    const left: u32 = @intCast(c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    const right: u32 = @intCast(c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    const top: u32 = @intCast(c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
+    const bottom: u32 = @intCast(c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+
+    try std.testing.expectEqual(layer_mod.Edge.top, layer_mod.exclusiveEdgeFor(top, 30));
+    try std.testing.expectEqual(layer_mod.Edge.top, layer_mod.exclusiveEdgeFor(top | left | right, 30));
+    try std.testing.expectEqual(layer_mod.Edge.bottom, layer_mod.exclusiveEdgeFor(bottom, 30));
+    try std.testing.expectEqual(layer_mod.Edge.bottom, layer_mod.exclusiveEdgeFor(bottom | left | right, 30));
+    try std.testing.expectEqual(layer_mod.Edge.left, layer_mod.exclusiveEdgeFor(left, 30));
+    try std.testing.expectEqual(layer_mod.Edge.left, layer_mod.exclusiveEdgeFor(left | top | bottom, 30));
+    try std.testing.expectEqual(layer_mod.Edge.right, layer_mod.exclusiveEdgeFor(right, 30));
+    try std.testing.expectEqual(layer_mod.Edge.right, layer_mod.exclusiveEdgeFor(right | top | bottom, 30));
+
+    // Adjacent-only anchors and full spans without a single reserved edge are
+    // ambiguous; the protocol reserves nothing in that case.
+    try std.testing.expectEqual(layer_mod.Edge.none, layer_mod.exclusiveEdgeFor(bottom | left, 30));
+    try std.testing.expectEqual(layer_mod.Edge.none, layer_mod.exclusiveEdgeFor(left | top, 30));
+    try std.testing.expectEqual(layer_mod.Edge.none, layer_mod.exclusiveEdgeFor(left | right, 30));
+    try std.testing.expectEqual(layer_mod.Edge.none, layer_mod.exclusiveEdgeFor(top | bottom, 30));
+    try std.testing.expectEqual(layer_mod.Edge.none, layer_mod.exclusiveEdgeFor(0, 30));
+    try std.testing.expectEqual(layer_mod.Edge.none, layer_mod.exclusiveEdgeFor(top, 0));
+    try std.testing.expectEqual(layer_mod.Edge.none, layer_mod.exclusiveEdgeFor(top, -1));
+}
+
+const MockIpcHost = struct {
+    reload_calls: u32 = 0,
+    cycle_layout_calls: u32 = 0,
+    quit_calls: u32 = 0,
+    switch_calls: u32 = 0,
+    last_workspace: u32 = 0,
+    last_layout: [64]u8 = undefined,
+    last_layout_len: usize = 0,
+    last_eval: [256]u8 = undefined,
+    last_eval_len: usize = 0,
+    active_workspace: u32 = 2,
+
+    fn host(self: *MockIpcHost) ipc_mod.Host {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    const vtable = ipc_mod.Host.VTable{
+        .reload = onReload,
+        .hasLayout = onHasLayout,
+        .setLayout = onSetLayout,
+        .cycleLayout = onCycleLayout,
+        .switchWorkspace = onSwitchWorkspace,
+        .evalLua = onEval,
+        .collectWorkspaces = onCollectWorkspaces,
+        .collectWindows = onCollectWindows,
+        .quit = onQuit,
+    };
+
+    fn onReload(ctx: *anyopaque) void {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        self.reload_calls += 1;
+    }
+
+    fn onHasLayout(ctx: *anyopaque, name: []const u8) bool {
+        _ = ctx;
+        return std.mem.eql(u8, name, "dwindle") or
+            std.mem.eql(u8, name, "master") or
+            std.mem.eql(u8, name, "monocle");
+    }
+
+    fn onSetLayout(ctx: *anyopaque, name: []const u8) void {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        const n = @min(self.last_layout.len, name.len);
+        @memcpy(self.last_layout[0..n], name[0..n]);
+        self.last_layout_len = n;
+    }
+
+    fn onCycleLayout(ctx: *anyopaque) void {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        self.cycle_layout_calls += 1;
+    }
+
+    fn onSwitchWorkspace(ctx: *anyopaque, workspace: u32) bool {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        self.switch_calls += 1;
+        self.last_workspace = workspace;
+        self.active_workspace = workspace;
+        return true;
+    }
+
+    fn onEval(
+        ctx: *anyopaque,
+        gpa: std.mem.Allocator,
+        source: []const u8,
+    ) anyerror!engine_mod.EvalResult {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        const n = @min(self.last_eval.len, source.len);
+        @memcpy(self.last_eval[0..n], source[0..n]);
+        self.last_eval_len = n;
+
+        if (std.mem.eql(u8, source, "return 1 + 2")) {
+            return .{ .ok = .{ .number = 3.0 } };
+        }
+        if (std.mem.eql(u8, source, "return 'hi'")) {
+            const text = try gpa.dupe(u8, "hi");
+            return .{ .ok = .{ .string = text } };
+        }
+        if (std.mem.eql(u8, source, "return sand")) {
+            const text = try gpa.dupe(u8, "table: 0x1234");
+            return .{ .ok = .{ .string = text } };
+        }
+        if (std.mem.eql(u8, source, "error")) {
+            const message = try gpa.dupe(u8, "boom");
+            return .{ .err = message };
+        }
+        return .{ .ok = .nil_value };
+    }
+
+    fn onCollectWorkspaces(
+        ctx: *anyopaque,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(ipc_mod.WorkspaceInfo),
+    ) anyerror!void {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        var id: u32 = 1;
+        while (id <= 9) : (id += 1) {
+            try out.append(gpa, .{
+                .id = id,
+                .active = id == self.active_workspace,
+                .layout = if (id == 1) "master" else "dwindle",
+                .window_count = if (id == 1) @as(usize, 2) else 0,
+            });
+        }
+    }
+
+    fn onCollectWindows(
+        ctx: *anyopaque,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(ipc_mod.WindowInfo),
+    ) anyerror!void {
+        _ = ctx;
+        try out.append(gpa, .{
+            .id = 7,
+            .app_id = "foot",
+            .title = "term \"one\"",
+            .workspace = 1,
+            .floating = false,
+            .focused = true,
+        });
+        try out.append(gpa, .{
+            .id = 9,
+            .app_id = "mpv",
+            .title = "video",
+            .workspace = 2,
+            .floating = true,
+            .focused = false,
+        });
+    }
+
+    fn onQuit(ctx: *anyopaque) void {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        self.quit_calls += 1;
+    }
+};
+
+fn dispatchJson(host: *MockIpcHost, line: []const u8) !struct {
+    action: ipc_mod.Action,
+    out: std.ArrayList(u8),
+} {
+    var out = std.ArrayList(u8).init(std.testing.allocator);
+    const action = ipc_mod.dispatch(host.host(), std.testing.allocator, line, &out);
+    return .{ .action = action, .out = out };
+}
+
+test "14a. IPC parseLine accepts every documented command and rejects bad input" {
+    try std.testing.expectEqual(ipc_mod.Command.reload, try ipc_mod.parseLine("reload"));
+    try std.testing.expectEqual(ipc_mod.Command.workspaces, try ipc_mod.parseLine("workspaces\n"));
+    try std.testing.expectEqual(ipc_mod.Command.windows, try ipc_mod.parseLine("  windows  "));
+    try std.testing.expectEqual(ipc_mod.Command.quit, try ipc_mod.parseLine("quit"));
+
+    const layout = try ipc_mod.parseLine("layout master");
+    try std.testing.expectEqualStrings("master", layout.layout);
+    const cycle = try ipc_mod.parseLine("layout cycle");
+    try std.testing.expectEqualStrings("cycle", cycle.layout);
+    const workspace = try ipc_mod.parseLine("workspace 7");
+    try std.testing.expectEqual(@as(u32, 7), workspace.workspace);
+    const eval_cmd = try ipc_mod.parseLine("eval return 1 + 2");
+    try std.testing.expectEqualStrings("return 1 + 2", eval_cmd.eval);
+
+    try std.testing.expectError(error.EmptyCommand, ipc_mod.parseLine("   \n"));
+    try std.testing.expectError(error.UnknownCommand, ipc_mod.parseLine("do-things"));
+    try std.testing.expectError(error.MissingArgument, ipc_mod.parseLine("layout"));
+    try std.testing.expectError(error.MissingArgument, ipc_mod.parseLine("workspace"));
+    try std.testing.expectError(error.InvalidWorkspace, ipc_mod.parseLine("workspace 0"));
+    try std.testing.expectError(error.InvalidWorkspace, ipc_mod.parseLine("workspace 10"));
+    try std.testing.expectError(error.InvalidWorkspace, ipc_mod.parseLine("workspace two"));
+    try std.testing.expectError(error.MissingArgument, ipc_mod.parseLine("eval"));
+}
+
+test "14b. IPC dispatch: reload/layout/workspace/quit drive the host" {
+    var host = MockIpcHost{};
+
+    {
+        const result = try dispatchJson(&host, "reload");
+        defer result.out.deinit();
+        try std.testing.expectEqual(@as(u32, 1), host.reload_calls);
+        try std.testing.expectEqual(ipc_mod.Action.none, result.action);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"ok\":true") != null);
+    }
+
+    {
+        const result = try dispatchJson(&host, "layout master");
+        defer result.out.deinit();
+        try std.testing.expectEqualStrings("master", host.last_layout[0..host.last_layout_len]);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"layout\":\"master\"") != null);
+    }
+
+    {
+        const result = try dispatchJson(&host, "layout cycle");
+        defer result.out.deinit();
+        try std.testing.expectEqual(@as(u32, 1), host.cycle_layout_calls);
+        // cycle_layout() must not route through set_layout.
+        try std.testing.expectEqualStrings("master", host.last_layout[0..host.last_layout_len]);
+    }
+
+    {
+        const result = try dispatchJson(&host, "layout nope");
+        defer result.out.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"ok\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "unknown layout: nope") != null);
+    }
+
+    {
+        const result = try dispatchJson(&host, "workspace 5");
+        defer result.out.deinit();
+        try std.testing.expectEqual(@as(u32, 1), host.switch_calls);
+        try std.testing.expectEqual(@as(u32, 5), host.last_workspace);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"workspace\":5") != null);
+    }
+
+    {
+        const result = try dispatchJson(&host, "workspace 12");
+        defer result.out.deinit();
+        try std.testing.expectEqual(@as(u32, 1), host.switch_calls);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"ok\":false") != null);
+    }
+
+    {
+        const result = try dispatchJson(&host, "quit");
+        defer result.out.deinit();
+        try std.testing.expectEqual(ipc_mod.Action.quit, result.action);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"command\":\"quit\"") != null);
+        // The transport sends the response before invoking quit; dispatch in
+        // isolation must not terminate anything itself.
+        try std.testing.expectEqual(@as(u32, 0), host.quit_calls);
+    }
+
+    {
+        var result = try dispatchJson(&host, "workspaces");
+        defer result.out.deinit();
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            result.out.items,
+            .{},
+        );
+        defer parsed.deinit();
+        const workspaces = parsed.value.object.get("workspaces").?.array;
+        try std.testing.expectEqual(@as(usize, 9), workspaces.items.len);
+        try std.testing.expectEqual(@as(i64, 5), parsed.value.object.get("active").?.integer);
+    }
+}
+
+test "14c. IPC workspaces/windows JSON has the waybar-friendly schema" {
+    var host = MockIpcHost{};
+
+    var ws_result = try dispatchJson(&host, "workspaces");
+    defer ws_result.out.deinit();
+
+    const parsed_ws = try std.json.parseFromSlice(
+        std.json.Value,
+        std.testing.allocator,
+        ws_result.out.items,
+        .{},
+    );
+    defer parsed_ws.deinit();
+
+    try std.testing.expect(parsed_ws.value.object.get("ok").?.bool);
+    try std.testing.expectEqual(@as(i64, 2), parsed_ws.value.object.get("active").?.integer);
+    const workspaces = parsed_ws.value.object.get("workspaces").?.array;
+    try std.testing.expectEqual(@as(usize, 9), workspaces.items.len);
+    const first = workspaces.items[0].object;
+    try std.testing.expectEqual(@as(i64, 1), first.get("id").?.integer);
+    try std.testing.expect(!first.get("active").?.bool);
+    try std.testing.expectEqualStrings("master", first.get("layout").?.string);
+    try std.testing.expectEqual(@as(i64, 2), first.get("window_count").?.integer);
+    try std.testing.expect(workspaces.items[1].object.get("active").?.bool);
+
+    var win_result = try dispatchJson(&host, "windows");
+    defer win_result.out.deinit();
+
+    const parsed_win = try std.json.parseFromSlice(
+        std.json.Value,
+        std.testing.allocator,
+        win_result.out.items,
+        .{},
+    );
+    defer parsed_win.deinit();
+
+    const windows = parsed_win.value.object.get("windows").?.array;
+    try std.testing.expectEqual(@as(usize, 2), windows.items.len);
+    const foot = windows.items[0].object;
+    try std.testing.expectEqual(@as(i64, 7), foot.get("id").?.integer);
+    try std.testing.expectEqualStrings("foot", foot.get("app_id").?.string);
+    try std.testing.expectEqualStrings("term \"one\"", foot.get("title").?.string);
+    try std.testing.expectEqual(@as(i64, 1), foot.get("workspace").?.integer);
+    try std.testing.expect(!foot.get("floating").?.bool);
+    try std.testing.expect(foot.get("focused").?.bool);
+    const mpv = windows.items[1].object;
+    try std.testing.expect(mpv.get("floating").?.bool);
+    try std.testing.expect(!mpv.get("focused").?.bool);
+}
+
+test "14d. IPC eval returns JSON values and errors" {
+    var host = MockIpcHost{};
+
+    {
+        const result = try dispatchJson(&host, "eval return 1 + 2");
+        defer result.out.deinit();
+        try std.testing.expectEqualStrings("return 1 + 2", host.last_eval[0..host.last_eval_len]);
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            result.out.items,
+            .{},
+        );
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("result").?.integer);
+    }
+
+    {
+        const result = try dispatchJson(&host, "eval return 'hi'");
+        defer result.out.deinit();
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            result.out.items,
+            .{},
+        );
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("hi", parsed.value.object.get("result").?.string);
+    }
+
+    {
+        const result = try dispatchJson(&host, "eval return sand");
+        defer result.out.deinit();
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            result.out.items,
+            .{},
+        );
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("table: 0x1234", parsed.value.object.get("result").?.string);
+    }
+
+    {
+        const result = try dispatchJson(&host, "eval error");
+        defer result.out.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"ok\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "boom") != null);
+    }
+
+    {
+        const result = try dispatchJson(&host, "eval return nil");
+        defer result.out.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"result\":null") != null);
+    }
+}
+
+test "14e. IPC socket path uses the documented name in the runtime dir" {
+    const path = try ipc_mod.socketPath(std.testing.allocator, "/run/user/1000", "wayland-0");
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqualStrings("/run/user/1000/sandwm-wayland-0.sock", path);
+}
+
+test "15. LuaJIT evalLua evaluates expressions, side effects, and errors" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString("sand.style = { gaps_in = 4 }", "phase5_eval");
+
+    var sum = try rt.evalLua(std.testing.allocator, "return 1 + 2");
+    defer sum.deinit(std.testing.allocator);
+    switch (sum) {
+        .ok => |value| switch (value) {
+            .number => |n| try std.testing.expectApproxEqAbs(@as(f64, 3.0), n, 0.0001),
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    var text = try rt.evalLua(std.testing.allocator, "return 'sandwm'");
+    defer text.deinit(std.testing.allocator);
+    switch (text) {
+        .ok => |value| switch (value) {
+            .string => |s| try std.testing.expectEqualStrings("sandwm", s),
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    var boolean = try rt.evalLua(std.testing.allocator, "return true");
+    defer boolean.deinit(std.testing.allocator);
+    switch (boolean) {
+        .ok => |value| switch (value) {
+            .boolean => |b| try std.testing.expect(b),
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    // Tables/functions go through Lua's tostring() and are returned as JSON
+    // strings by the IPC layer.
+    var table = try rt.evalLua(std.testing.allocator, "return { 1, 2, 3 }");
+    defer table.deinit(std.testing.allocator);
+    switch (table) {
+        .ok => |value| switch (value) {
+            .string => |s| try std.testing.expect(std.mem.startsWith(u8, s, "table:")),
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    // Side effects reach the compositor through the normal HostApi.
+    var side_effect = try rt.evalLua(std.testing.allocator, "sand.workspace(4)");
+    defer side_effect.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 1), host.workspace_call_count);
+    try std.testing.expectEqual(@as(u32, 4), host.workspace_calls[0]);
+
+    // Lua errors come back as EvalResult.err instead of aborting evaluation.
+    var failure = try rt.evalLua(std.testing.allocator, "error('kaboom')");
+    defer failure.deinit(std.testing.allocator);
+    switch (failure) {
+        .err => |message| try std.testing.expect(std.mem.indexOf(u8, message, "kaboom") != null),
+        .ok => return error.TestUnexpectedResult,
+    }
+
+    // The VM stays usable after an error.
+    var recovery = try rt.evalLua(std.testing.allocator, "return 2 * 21");
+    defer recovery.deinit(std.testing.allocator);
+    switch (recovery) {
+        .ok => |value| switch (value) {
+            .number => |n| try std.testing.expectApproxEqAbs(@as(f64, 42.0), n, 0.0001),
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
 }

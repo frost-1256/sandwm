@@ -11,6 +11,8 @@ const animation = @import("animation.zig");
 const config_mod = @import("config.zig");
 const engine_mod = @import("script/engine.zig");
 const gles2_mod = @import("render/gles2.zig");
+const ipc_mod = @import("ipc.zig");
+const layer_mod = @import("layer.zig");
 const layout_mod = @import("layout/engine.zig");
 const luajit_mod = @import("script/luajit.zig");
 const runtime_mod = @import("script/runtime.zig");
@@ -44,10 +46,15 @@ pub const Server = struct {
     subcompositor: *c.wlr_subcompositor = undefined,
     data_device_manager: *c.wlr_data_device_manager = undefined,
     xdg_shell: *c.wlr_xdg_shell = undefined,
+    layer_shell: *c.wlr_layer_shell_v1 = undefined,
 
     output_layout: *c.wlr_output_layout = undefined,
     scene: *c.wlr_scene = undefined,
     scene_layout: *c.wlr_scene_output_layout = undefined,
+    /// Root children are kept in a fixed stacking order:
+    /// background layers, bottom layers, windows, top layers, overlay layers.
+    windows_tree: *c.wlr_scene_tree = undefined,
+    layer_trees: [layer_mod.LAYER_COUNT]*c.wlr_scene_tree = undefined,
 
     seat: *c.wlr_seat = undefined,
     cursor: *c.wlr_cursor = undefined,
@@ -57,6 +64,7 @@ pub const Server = struct {
     new_input: c.wl_listener = undefined,
     new_xdg_toplevel: c.wl_listener = undefined,
     new_xdg_popup: c.wl_listener = undefined,
+    new_layer_surface: c.wl_listener = undefined,
 
     cursor_motion: c.wl_listener = undefined,
     cursor_motion_absolute: c.wl_listener = undefined,
@@ -71,6 +79,7 @@ pub const Server = struct {
     keyboards: std.ArrayListUnmanaged(*input.Keyboard) = .{},
     mapped: std.ArrayListUnmanaged(*toplevel.Toplevel) = .{},
     toplevels: std.ArrayListUnmanaged(*toplevel.Toplevel) = .{},
+    layer_surfaces: std.ArrayListUnmanaged(*layer_mod.LayerSurface) = .{},
 
     workspaces: workspace_mod.Manager = undefined,
     applied_default_layout: ?[]u8 = null,
@@ -78,6 +87,9 @@ pub const Server = struct {
     arrange_pending: bool = false,
 
     focused: ?*toplevel.Toplevel = null,
+    /// Layer surface that currently owns keyboard focus (fuzzel etc.). The
+    /// toplevel in `focused` is kept so focus can be restored on unmap.
+    focused_layer: ?*layer_mod.LayerSurface = null,
     cursor_mode: CursorMode = .passthrough,
     grabbed: ?*toplevel.Toplevel = null,
     grab_x: f64 = 0,
@@ -92,6 +104,7 @@ pub const Server = struct {
 
     runtime: ConfigRuntime = undefined,
     watcher: ?*Watcher = null,
+    ipc: ?*ipc_mod.IpcServer = null,
     gles2: ?*gles2_mod.Gles2Renderer = null,
     animator: animation.Engine = .{},
     sigint_source: ?*c.wl_event_source = null,
@@ -181,10 +194,33 @@ pub const Server = struct {
         ) orelse return error.SceneLayoutCreateFailed;
         self.scene_layout = scene_layout;
 
+        // Fixed stacking order: background, bottom, windows, top, overlay.
+        // Toplevels live in their own subtree so raising a focused window
+        // never lifts it above bars or launchers.
+        const background_tree = c.wlr_scene_tree_create(&self.scene.tree) orelse
+            return error.SceneTreeCreateFailed;
+        const bottom_tree = c.wlr_scene_tree_create(&self.scene.tree) orelse
+            return error.SceneTreeCreateFailed;
+        self.windows_tree = c.wlr_scene_tree_create(&self.scene.tree) orelse
+            return error.SceneTreeCreateFailed;
+        const top_tree = c.wlr_scene_tree_create(&self.scene.tree) orelse
+            return error.SceneTreeCreateFailed;
+        const overlay_tree = c.wlr_scene_tree_create(&self.scene.tree) orelse
+            return error.SceneTreeCreateFailed;
+        self.layer_trees[layer_mod.LAYER_BACKGROUND] = background_tree;
+        self.layer_trees[layer_mod.LAYER_BOTTOM] = bottom_tree;
+        self.layer_trees[layer_mod.LAYER_TOP] = top_tree;
+        self.layer_trees[layer_mod.LAYER_OVERLAY] = overlay_tree;
+
         // xdg-shell is the standard protocol for application windows.
         const xdg_shell = c.wlr_xdg_shell_create(self.display, 3);
         if (xdg_shell == null) return error.XdgShellCreateFailed;
         self.xdg_shell = xdg_shell;
+
+        // wlr-layer-shell (waybar, swaybg, fuzzel, notifications, ...).
+        const layer_shell = c.wlr_layer_shell_v1_create(self.display, 4);
+        if (layer_shell == null) return error.LayerShellCreateFailed;
+        self.layer_shell = layer_shell;
 
         // Cursor + Xcursor theme manager. Even without a pointer device we
         // advertise the pointer capability so clients can create cursors.
@@ -252,6 +288,27 @@ pub const Server = struct {
 
         _ = c.setenv("WAYLAND_DISPLAY", self.socket_name.?, 1);
 
+        // IPC socket: `$XDG_RUNTIME_DIR/sandwm-<WAYLAND_DISPLAY>.sock` (or
+        // /tmp). Children inherit SANDWM_SOCKET so nested clients can find it.
+        const event_loop = c.wl_display_get_event_loop(self.display) orelse
+            return error.EventLoopMissing;
+        self.ipc = ipc_mod.IpcServer.init(
+            self.gpa,
+            self.ipcHost(),
+            std.mem.span(self.socket_name.?),
+            event_loop,
+        ) catch |err| blk: {
+            log(c.WLR_ERROR, "sandwm: failed to start IPC server: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        if (self.ipc) |ipc| {
+            if (self.gpa.dupeZ(u8, ipc.path)) |socket_z| {
+                _ = c.setenv("SANDWM_SOCKET", socket_z.ptr, 1);
+                self.gpa.free(socket_z);
+            } else |_| {}
+            log(c.WLR_INFO, "sandwm: IPC listening on {s}", .{ipc.path});
+        }
+
         if (self.startup_cmd) |cmd| {
             var child = std.process.Child.init(&.{ "/bin/sh", "-c", cmd }, self.gpa);
             child.stdin_behavior = .Inherit;
@@ -282,6 +339,9 @@ pub const Server = struct {
 
         self.new_xdg_popup.notify = toplevel.handleNewPopup;
         c.wl_signal_add(&self.xdg_shell.events.new_popup, &self.new_xdg_popup);
+
+        self.new_layer_surface.notify = layer_mod.handleNewLayerSurface;
+        c.wl_signal_add(&self.layer_shell.events.new_surface, &self.new_layer_surface);
 
         self.cursor_motion.notify = input.handleCursorMotion;
         c.wl_signal_add(&self.cursor.events.motion, &self.cursor_motion);
@@ -365,6 +425,7 @@ pub const Server = struct {
         c.wl_list_remove(&self.new_input.link);
         c.wl_list_remove(&self.new_xdg_toplevel.link);
         c.wl_list_remove(&self.new_xdg_popup.link);
+        c.wl_list_remove(&self.new_layer_surface.link);
         c.wl_list_remove(&self.cursor_motion.link);
         c.wl_list_remove(&self.cursor_motion_absolute.link);
         c.wl_list_remove(&self.cursor_button.link);
@@ -374,6 +435,10 @@ pub const Server = struct {
         c.wl_list_remove(&self.request_set_selection.link);
 
         if (self.watcher) |w| w.deinit();
+        if (self.ipc) |ipc| {
+            ipc.deinit();
+            self.ipc = null;
+        }
         if (self.sigint_source) |s| _ = c.wl_event_source_remove(s);
         if (self.sigterm_source) |s| _ = c.wl_event_source_remove(s);
         if (self.sigusr1_source) |s| _ = c.wl_event_source_remove(s);
@@ -397,6 +462,7 @@ pub const Server = struct {
 
         self.toplevels.deinit(self.gpa);
         self.mapped.deinit(self.gpa);
+        self.layer_surfaces.deinit(self.gpa);
         self.outputs.deinit(self.gpa);
         self.keyboards.deinit(self.gpa);
 
@@ -412,8 +478,14 @@ pub const Server = struct {
         if (!t.mapped) return;
         if (t.workspace != self.workspaces.active) return;
 
+        // A launcher/bar may currently own keyboard focus. Re-enter the
+        // toplevel even when it is already the logical focus.
+        const had_layer_focus = self.focused_layer != null;
+        self.focused_layer = null;
+
         if (self.focused == t) {
             self.workspaces.get(t.workspace).focus_id = t.id;
+            if (had_layer_focus) self.notifyKeyboardEnter(t.xdg_surface.surface);
             return;
         }
 
@@ -425,17 +497,7 @@ pub const Server = struct {
         c.wlr_scene_node_raise_to_top(&t.scene_tree.node);
         _ = c.wlr_xdg_toplevel_set_activated(t.xdg_toplevel, true);
 
-        const keyboard = c.wlr_seat_get_keyboard(self.seat);
-        if (keyboard != null) {
-            const kb: *c.wlr_keyboard = @ptrCast(keyboard);
-            c.wlr_seat_keyboard_notify_enter(
-                self.seat,
-                t.xdg_surface.surface,
-                &kb.keycodes,
-                kb.num_keycodes,
-                &kb.modifiers,
-            );
-        }
+        self.notifyKeyboardEnter(t.xdg_surface.surface);
         self.focused = t;
         self.workspaces.get(t.workspace).focus_id = t.id;
         self.runtime.fireHook(.window_focus, t.id);
@@ -453,6 +515,51 @@ pub const Server = struct {
         self.scheduleAllOutputFrames();
     }
 
+    fn notifyKeyboardEnter(self: *Server, surface: *c.wlr_surface) void {
+        const keyboard = c.wlr_seat_get_keyboard(self.seat);
+        if (keyboard == null) return;
+        const kb: *c.wlr_keyboard = @ptrCast(keyboard);
+        c.wlr_seat_keyboard_notify_enter(
+            self.seat,
+            surface,
+            &kb.keycodes,
+            kb.num_keycodes,
+            &kb.modifiers,
+        );
+    }
+
+    /// Gives keyboard focus to a layer surface (EXCLUSIVE on map, ON_DEMAND on
+    /// click). The previously focused toplevel stays in `self.focused` so
+    /// `restoreFocusFromLayer()` can bring it back when the launcher closes.
+    pub fn focusLayerSurface(self: *Server, ls: *layer_mod.LayerSurface) void {
+        if (self.shutting_down or !ls.mapped) return;
+        if (self.focused_layer == ls) return;
+
+        self.focused_layer = ls;
+        self.notifyKeyboardEnter(ls.wlr_layer_surface.surface);
+        log(c.WLR_INFO, "sandwm: keyboard focus -> layer surface namespace={s}", .{ls.namespace()});
+    }
+
+    /// Called when the focused layer surface unmaps/destroys. Keyboard focus
+    /// returns to the previously focused toplevel (or the workspace's last
+    /// focused window) as if the launcher had never existed.
+    pub fn restoreFocusFromLayer(self: *Server) void {
+        self.focused_layer = null;
+        if (self.shutting_down) return;
+
+        if (self.focused) |t| {
+            if (t.mapped and t.workspace == self.workspaces.active) {
+                self.notifyKeyboardEnter(t.xdg_surface.surface);
+                log(c.WLR_INFO, "sandwm: keyboard focus restored to toplevel id={d}", .{t.id});
+                self.scheduleAllOutputFrames();
+                return;
+            }
+        }
+        self.focused = null;
+        self.ensureFocus();
+        self.scheduleAllOutputFrames();
+    }
+
     /// Drop keyboard focus without touching workspace bookkeeping.
     pub fn clearFocus(self: *Server) void {
         const prev_focused = self.focused;
@@ -460,6 +567,7 @@ pub const Server = struct {
             _ = c.wlr_xdg_toplevel_set_activated(t.xdg_toplevel, false);
         }
         self.focused = null;
+        self.focused_layer = null;
         c.wlr_seat_keyboard_clear_focus(self.seat);
         if (prev_focused) |prev| {
             const now_ns = animation.monotonicNowNs();
@@ -475,6 +583,7 @@ pub const Server = struct {
     pub fn ensureFocus(self: *Server) void {
         if (self.shutting_down) return;
         if (self.focused != null) return;
+        if (self.focused_layer != null) return;
 
         const ws = self.workspaces.activeWorkspace();
         if (ws.focus_id) |id| {
@@ -567,18 +676,41 @@ pub const Server = struct {
         }
     }
 
-    /// Bounding box of all outputs; the layout area shared by every workspace.
+    /// Bounding box of the outputs' `usable_area`s: the layout area shared by
+    /// every workspace. Layer-shell exclusive zones (bars, docks) shrink each
+    /// output's usable area before it is used for tiling.
     fn layoutArea(self: *Server) ?layout_mod.Rect {
         if (self.outputs.items.len == 0) return null;
-        var box: c.wlr_box = undefined;
-        c.wlr_output_layout_get_box(self.output_layout, null, &box);
-        if (box.width <= 0 or box.height <= 0) return null;
+
+        var min_x: i32 = std.math.maxInt(i32);
+        var min_y: i32 = std.math.maxInt(i32);
+        var max_x: i32 = std.math.minInt(i32);
+        var max_y: i32 = std.math.minInt(i32);
+        var any = false;
+
+        for (self.outputs.items) |out| {
+            const area = out.usable_area;
+            if (area.width <= 0 or area.height <= 0) continue;
+            any = true;
+            min_x = @min(min_x, area.x);
+            min_y = @min(min_y, area.y);
+            max_x = @max(max_x, area.x + area.width);
+            max_y = @max(max_y, area.y + area.height);
+        }
+
+        if (!any) return null;
         return .{
-            .x = box.x,
-            .y = box.y,
-            .width = box.width,
-            .height = box.height,
+            .x = min_x,
+            .y = min_y,
+            .width = max_x - min_x,
+            .height = max_y - min_y,
         };
+    }
+
+    /// Recompute layer-shell geometry for every output (which also refreshes
+    /// `usable_area`) and retile windows.
+    pub fn arrangeLayers(self: *Server) void {
+        layer_mod.arrangeAll(self);
     }
 
     /// Recompute tile geometry for the active workspace and apply it to every
@@ -922,6 +1054,25 @@ pub const Server = struct {
         };
     }
 
+    pub fn ipcHost(self: *Server) ipc_mod.Host {
+        return .{
+            .ctx = self,
+            .vtable = &ipc_vtable,
+        };
+    }
+
+    const ipc_vtable = ipc_mod.Host.VTable{
+        .reload = ipcReload,
+        .hasLayout = ipcHasLayout,
+        .setLayout = ipcSetLayout,
+        .cycleLayout = ipcCycleLayout,
+        .switchWorkspace = ipcSwitchWorkspace,
+        .evalLua = ipcEvalLua,
+        .collectWorkspaces = ipcCollectWorkspaces,
+        .collectWindows = ipcCollectWindows,
+        .quit = ipcQuit,
+    };
+
     const host_vtable = HostApi.VTable{
         .quit = hostQuit,
         .reload = hostReload,
@@ -1136,6 +1287,87 @@ fn hostSwapMaster(ctx: *anyopaque) void {
 fn hostToggleFloating(ctx: *anyopaque) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     self.toggleFocusedFloating();
+}
+
+fn ipcReload(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.runtime.requestReload();
+}
+
+fn ipcHasLayout(ctx: *anyopaque, name: []const u8) bool {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    if (std.mem.eql(u8, name, layout_mod.LAYOUT_DWINDLE)) return true;
+    if (std.mem.eql(u8, name, layout_mod.LAYOUT_MASTER)) return true;
+    return self.runtime.config.layout.findCustom(name) != null;
+}
+
+fn ipcSetLayout(ctx: *anyopaque, name: []const u8) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.setActiveLayout(name);
+}
+
+fn ipcCycleLayout(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.cycleLayout();
+}
+
+fn ipcSwitchWorkspace(ctx: *anyopaque, workspace: u32) bool {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    if (workspace < 1 or workspace > workspace_mod.MAX_WORKSPACES) return false;
+    self.switchWorkspace(workspace);
+    return true;
+}
+
+fn ipcEvalLua(
+    ctx: *anyopaque,
+    gpa: std.mem.Allocator,
+    source: []const u8,
+) !engine_mod.EvalResult {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    return self.runtime.evalLua(gpa, source);
+}
+
+fn ipcCollectWorkspaces(
+    ctx: *anyopaque,
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(ipc_mod.WorkspaceInfo),
+) !void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    var id: u32 = 1;
+    while (id <= workspace_mod.MAX_WORKSPACES) : (id += 1) {
+        const ws = self.workspaces.getConst(id);
+        try out.append(gpa, .{
+            .id = id,
+            .active = id == self.workspaces.active,
+            .layout = ws.layout_name,
+            .window_count = ws.order.items.len,
+        });
+    }
+}
+
+fn ipcCollectWindows(
+    ctx: *anyopaque,
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(ipc_mod.WindowInfo),
+) !void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    for (self.toplevels.items) |t| {
+        if (!t.mapped) continue;
+        try out.append(gpa, .{
+            .id = t.id,
+            .app_id = toplevelAppId(t),
+            .title = toplevelTitle(t),
+            .workspace = t.workspace,
+            .floating = t.floating,
+            .focused = self.focused == t,
+        });
+    }
+}
+
+fn ipcQuit(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    log(c.WLR_INFO, "sandwm: quit requested via IPC", .{});
+    c.wl_display_terminate(self.display);
 }
 
 fn hostLog(ctx: *anyopaque, level: LogLevel, msg: []const u8) void {

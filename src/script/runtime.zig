@@ -199,6 +199,29 @@ pub const ConfigRuntime = struct {
         }
     }
 
+    /// Evaluates arbitrary Lua code for the IPC `eval` command. A reload
+    /// requested by the evaluated code is deferred until the call returns.
+    /// The returned value owns its strings; free it with `EvalResult.deinit`.
+    pub fn evalLua(
+        self: *ConfigRuntime,
+        gpa: std.mem.Allocator,
+        source: []const u8,
+    ) !engine_mod.EvalResult {
+        const engine = self.engine orelse {
+            const message = try gpa.dupe(u8, "no Lua engine active (built-in configuration)");
+            return .{ .err = message };
+        };
+
+        self.in_script_call += 1;
+        const result = engine.eval(gpa, source);
+        self.in_script_call -= 1;
+
+        if (self.in_script_call == 0 and self.reload_pending) {
+            self.performReload();
+        }
+        return result;
+    }
+
     pub fn evalEasing(self: *const ConfigRuntime, t: f32) f32 {
         return self.config.evalEasing(t);
     }

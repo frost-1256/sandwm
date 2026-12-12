@@ -1,10 +1,57 @@
 # sandwm
 
-A small, elegant, highly customizable Wayland tiling compositor written in
-Zig on top of wlroots. Phases 1–3 are implemented: a minimal compositor with
-xdg-shell windows, keyboard and pointer input and a wlroots scene graph; a
-LuaJIT configuration runtime with safe hot reload; and a tiling engine with
-master-stack, dwindle, Lua custom layouts and nine per-workspace layouts.
+A small, elegant, highly customizable Wayland tiling compositor written in Zig
+on top of [wlroots](https://gitlab.freedesktop.org/wlroots/wlroots). It aims to
+be pleasant for daily use: tiling layouts, a Lua configuration language with
+safe hot reload, a custom GLES2 renderer, wlr-layer-shell support for bars and
+launchers, and a small IPC interface for scripting.
+
+Phases 1–5 are implemented:
+
+- **Phase 1** — Nix dev shell, build system, minimal compositor with
+  xdg-shell windows, keyboard/pointer input and a wlroots scene graph.
+- **Phase 2** — LuaJIT configuration runtime with atomic hot reload, hooks,
+  keybindings and rollback on errors.
+- **Phase 3** — Master-stack and dwindle layouts, Lua custom layouts, and nine
+  independent workspaces.
+- **Phase 4** — Custom GLES2 renderer (rounded corners, gradient borders,
+  shadows, Dual Kawase backdrop blur, user fragment shaders) and animated
+  geometry/opacity with built-in or Lua easing curves.
+- **Phase 5** — wlr-layer-shell (waybar, swaybg, fuzzel, notifications, …),
+  `exclusive_zone`-aware tiling, the `sandwm` IPC socket and the `sandctl`
+  command-line client.
+
+## Features
+
+- xdg-shell toplevels and popups, focus-follows-click, interactive move/resize
+  for floating windows.
+- Tiling layouts:
+  - `master` — `master_count` master columns take `master_ratio` of the width,
+    remaining windows are stacked vertically on the right.
+  - `dwindle` — recursively halves the remaining area.
+  - Lua custom layouts registered with `sand.register_layout`.
+- Nine workspaces, each with its own layout, master ratio/count, tiling order
+  and focus-restore state.
+- LuaJIT configuration (`init.lua`) with hot reload:
+  - atomic config swaps; syntax or validation errors keep the previous config,
+  - `sand.style`, `sand.animations`, `sand.bind`, `sand.on`,
+  - custom easing functions and custom layout callbacks,
+  - `SIGUSR1` and inotify-triggered reloads.
+- Custom GLES2 render pass:
+  - SDF rounded corners, gradient borders, drop shadows,
+  - Dual Kawase backdrop blur for translucent windows,
+  - optional per-style custom GLSL ES 1.00 fragment shader with automatic
+    fallback if compilation fails,
+  - `wlr_scene` pixman fallback when no GLES2 renderer is available.
+- wlr-layer-shell-v1:
+  - `background`, `bottom`, `top` and `overlay` layers in the correct stacking
+    order for both renderers,
+  - per-output `usable_area` derived from `exclusive_zone` and margins, used by
+    the tiling engine,
+  - `KEYBOARD_INTERACTIVITY_EXCLUSIVE` / `ON_DEMAND` focus handling, with focus
+    restored to the previous window when a launcher closes.
+- IPC over a Unix socket with JSON responses and the `sandctl` CLI.
+- No X11 dependency.
 
 ## Toolchain
 
@@ -14,37 +61,82 @@ master-stack, dwindle, Lua custom layouts and nine per-workspace layouts.
 | wlroots   | 0.20.2  |
 | nixpkgs   | `nixos-unstable` (pinned in `flake.lock`) |
 | Wayland   | 1.26    |
+| LuaJIT    | 2.1     |
 
 wlroots 0.20 is the latest stable series in nixpkgs; its C API is used directly
-via `@cImport` (with `WLR_USE_UNSTABLE`). Zig 0.14.1 is pinned because it is the
-matching stable toolchain in nixpkgs and has the mature `std.Build` API this
+through `@cImport` (with `WLR_USE_UNSTABLE`). Zig 0.14.1 is pinned because it is
+the matching stable toolchain in nixpkgs and has the mature `std.Build` API this
 project targets.
 
-## Build
+## Build and test
 
 ```sh
-nix develop
-zig build
+nix develop -c zig build        # builds zig-out/bin/sandwm and zig-out/bin/sandctl
+nix develop -c zig build test   # runs the unit test suite
 ```
 
-The binary is written to `zig-out/bin/sandwm`. The build generates the
-`xdg-shell` protocol header and private code with `wayland-scanner` from the
-`wayland-protocols` package discovered through pkg-config.
+The build generates protocol bindings at build time with `wayland-scanner`:
 
-## Run
+- `xdg-shell` from `wayland-protocols`,
+- `wlr-layer-shell-unstable-v1` from `wlr-protocols` (added to the dev shell in
+  `flake.nix`).
+
+Both binaries are installed into `zig-out/bin`:
+
+```
+zig-out/bin/sandwm    compositor
+zig-out/bin/sandctl   IPC client
+```
+
+## Running
+
+### Nested on an existing Wayland desktop
+
+This is the easiest way to try sandwm without leaving your current session. When
+`WAYLAND_DISPLAY` is set, wlroots automatically picks the Wayland backend and
+sandwm appears as a regular window:
 
 ```sh
-# Start on the current Wayland session (nested) or on DRM, depending on env:
-./zig-out/bin/sandwm
-
-# Start with a terminal (or any command) as a Wayland client:
-./zig-out/bin/sandwm -s foot
-
-# Headless smoke test:
-WLR_BACKENDS=headless WLR_RENDERER=pixman timeout 3 ./zig-out/bin/sandwm -c examples/init.lua
+nix develop -c zig build
+./zig-out/bin/sandwm -c examples/init.lua -s foot
 ```
 
-Keybindings (from `examples/init.lua`):
+`-s` starts a command with `WAYLAND_DISPLAY` pointing at the new compositor, so
+`foot` (or any other terminal) becomes the first client. You can also start
+sandwm alone and launch clients with `Alt+Return`:
+
+```sh
+./zig-out/bin/sandwm -c examples/init.lua
+```
+
+To force a specific backend, use wlroots' environment variables, for example:
+
+```sh
+WLR_BACKENDS=wayland ./zig-out/bin/sandwm
+```
+
+### Real hardware
+
+Start sandwm from a free TTY (not from inside another compositor). wlroots then
+selects the DRM backend and uses libinput/libseat for input. Make sure your user
+can access DRM and input devices (for example via `seatd` or the `video`,
+`input` and `render` groups):
+
+```sh
+nix develop -c zig build
+./zig-out/bin/sandwm -c ~/.config/sandwm/init.lua
+```
+
+### Headless smoke test
+
+Useful for CI or for exercising IPC without a display:
+
+```sh
+WLR_BACKENDS=headless WLR_RENDERER=pixman \
+  ./zig-out/bin/sandwm -c examples/init.lua
+```
+
+### Default keybindings (`examples/init.lua`)
 
 | Keys | Action |
 |------|--------|
@@ -61,25 +153,137 @@ Keybindings (from `examples/init.lua`):
 | `Alt+Comma` / `Alt+Period` | adjust master count ∓1 |
 | `Alt+Shift+J` / `Alt+Shift+K` | swap with next / previous tiled window |
 | `Alt+Shift+H` | swap focused window with the master slot |
+| `Alt+Shift+R` | reload configuration |
 | Drag / `xdg_toplevel` move | move a floating window |
 | `xdg_toplevel` resize | resize a floating window |
 
-## Layouts and workspaces
+On a real VT, use `Ctrl+Alt+F…` to switch back to another VT if needed.
 
-Each of the nine workspaces keeps its own layout name, `master_ratio`
-(clamped to `0.15..0.85`), `master_count` (minimum 1), tiling order and the
-last-focused window used for focus restoration.
+## Configuration
 
-Built-in layouts:
+sandwm looks for `init.lua` in this order:
 
-- `master` — up to `master_count` master columns take `master_ratio` of the
-  width; remaining windows are stacked vertically to the right.
-- `dwindle` — recursively halves the remaining area (left/right when
-  `width >= height`, otherwise top/bottom).
+1. `-c <path>` on the command line,
+2. `$XDG_CONFIG_HOME/sandwm/init.lua`,
+3. `$HOME/.config/sandwm/init.lua`.
 
-Custom layouts are registered from Lua and receive `area`, `windows` and
-`opts`; they must return one `{ x, y, width, height }` per window. A Lua error
-or malformed result is logged and the engine falls back to `dwindle`:
+If no file exists, a small built-in default configuration is used. The file is
+reloaded automatically when it changes on disk; `SIGUSR1` and
+`sandctl reload` also trigger a reload. Reloads are atomic: if the new file has
+a syntax error or an invalid value, sandwm logs the error and keeps the
+previous configuration and Lua state.
+
+### `sand.layout`
+
+Selects the initial layout for every workspace:
+
+```lua
+sand.layout = "dwindle"   -- "dwindle", "master", or a custom registered name
+```
+
+### `sand.style`
+
+```lua
+sand.style = {
+    gaps_in = 6,
+    gaps_out = 12,
+    border_width = 2,
+    border_radius = 10,
+
+    -- Solid "#rrggbb" / "#rrggbbaa" or a two-stop gradient:
+    background = { "#0f172a", "#1e293b", angle = 135 },
+    border_active = { "#89b4fa", "#cba6f7", angle = 45 },
+    border_inactive = "#45475a",
+
+    opacity_active = 1.0,
+    opacity_inactive = 0.92,
+
+    blur = {
+        enabled = true,
+        radius = 8.0,
+        passes = 2,       -- Dual Kawase down/up passes, 1..6
+    },
+    shadow = {
+        enabled = true,
+        range = 20.0,
+        offset_x = 0.0,
+        offset_y = 6.0,
+        color = "#00000070",
+    },
+
+    -- Optional custom GLSL ES 1.00 fragment shader for windows:
+    -- custom_shader = [[ ... ]],
+}
+```
+
+Colors accept `#rrggbb` or `#rrggbbaa`. Gradient tables accept either
+`{ colors = { c1, c2 }, angle = deg }` or `{ c1, c2, angle = deg }`.
+
+#### `custom_shader`
+
+`sand.style.custom_shader` is a GLSL ES 1.00 fragment shader used for window
+surfaces. If compilation or linking fails, sandwm logs the error and falls back
+to the built-in rounded-texture shader.
+
+Available uniforms:
+
+| Uniform | Type | Meaning |
+|---------|------|---------|
+| `u_tex` | `sampler2D` | window texture |
+| `u_size` | `vec2` | window size in pixels |
+| `u_radius` | `float` | configured corner radius |
+| `u_opacity` | `float` | animated opacity |
+| `u_has_alpha` | `float` | 1.0 if the client buffer has alpha |
+| `u_time` | `float` | seconds since startup |
+| `u_focused` | `float` | 1.0 for the focused window |
+
+Varyings: `v_uv`, `v_tex_uv`, `v_local_px`.
+
+```lua
+sand.style.custom_shader = [[
+    precision mediump float;
+    uniform sampler2D u_tex;
+    uniform float u_opacity;
+    varying vec2 v_tex_uv;
+    void main() {
+        vec4 c = texture2D(u_tex, v_tex_uv);
+        gl_FragColor = c * u_opacity;
+    }
+]]
+```
+
+### `sand.animations`
+
+```lua
+sand.animations = {
+    enabled = true,
+    duration_ms = 220,
+    easing = "ease_out_cubic",  -- or a Lua function
+}
+```
+
+Built-in easings: `linear`, `ease_out_cubic`, `ease_in_out_cubic`,
+`ease_out_quad`, `ease_out_expo`, `spring`.
+
+A custom easing receives normalized time `t` in `[0, 1]` and must return a
+value in the same range. Errors, NaN and infinity fall back to
+`ease_out_cubic`:
+
+```lua
+sand.animations = {
+    enabled = true,
+    duration_ms = 220,
+    easing = function(t)
+        local inv = 1.0 - t
+        return 1.0 - inv * inv * inv
+    end,
+}
+```
+
+Animations apply to tile geometry and focus opacity. When animations are
+disabled, windows snap immediately.
+
+### `sand.register_layout`
 
 ```lua
 sand.register_layout("monocle", function(area, windows, opts)
@@ -97,41 +301,226 @@ sand.register_layout("monocle", function(area, windows, opts)
 end)
 ```
 
-`Server.arrange()` recomputes tiles on map/unmap/destroy, output changes,
-layout/order/floating/workspace changes and after every successful hot reload,
-so `gaps_in`, `gaps_out` and `sand.layout` updates apply immediately. Tiled
-windows also receive a `target_geo` rectangle that the Phase 4 animation
-engine can interpolate towards.
+Arguments:
+
+- `area` — `{ x, y, width, height }` of the output's usable area (exclusive
+  zones already removed),
+- `windows` — array of `{ app_id, title, floating }`,
+- `opts` — `{ gaps_in, gaps_out, master_ratio, master_count }`.
+
+The function must return exactly `#windows` rectangles. A Lua error, wrong
+count, or malformed rectangle is logged and the layout engine falls back to
+`dwindle`, so a bad layout script can never crash the compositor.
+
+### `sand.bind`
+
+```lua
+sand.bind("alt", "Return", function() sand.spawn("foot") end)
+sand.bind({ "alt", "shift" }, "q", function() sand.quit() end)
+```
+
+- Modifiers: a `+`-separated string (`"alt+shift"`) or a table
+  (`{ "alt", "shift" }`). Recognized names: `shift`, `ctrl`/`control`, `alt`/
+  `mod1`, `super`/`logo`/`mod4`/`win`/`meta`, `mod2`, `mod3`, `mod5`. An empty
+  string or `"none"` means no modifiers.
+- Keys: any xkb keysym name accepted by `xkb_keysym_from_name`, e.g. `Return`,
+  `Escape`, `Tab`, `h`, `1`, `minus`, `space`.
+- Bindings replace earlier bindings with the same modifiers/keysym, so user
+  overrides work cleanly.
+
+Available actions inside `sand`:
+
+| Function | Description |
+|----------|-------------|
+| `sand.quit()` | terminate sandwm |
+| `sand.reload()` | reload `init.lua` (safe from inside callbacks) |
+| `sand.spawn(cmd)` | spawn a shell command detached |
+| `sand.spawn({ "foot", "-a", "sand" })` | spawn an argv vector |
+| `sand.focus_next()` / `sand.focus_prev()` | cycle focus |
+| `sand.close_focused()` | ask the focused client to close |
+| `sand.set_layout(name)` | set the active workspace layout |
+| `sand.cycle_layout()` | cycle layouts |
+| `sand.workspace(n)` | switch to workspace `1..9` |
+| `sand.move_to_workspace(n)` | move the focused window |
+| `sand.adjust_master_ratio(delta)` | change master ratio |
+| `sand.adjust_master_count(delta)` | change master count |
+| `sand.swap_next()` / `sand.swap_prev()` | reorder tiling sequence |
+| `sand.swap_master()` | move focused window to the master slot |
+| `sand.toggle_floating()` | toggle floating for the focused window |
+
+### `sand.on`
+
+```lua
+sand.on("window_open", function(win)
+    if win.app_id == "foot" then
+        win:set_opacity(0.95)
+    end
+end)
+
+sand.on("config_reload", function()
+    -- runs after every successful reload
+end)
+```
+
+Events: `window_open`, `window_close`, `window_focus`, `config_reload`.
+Window objects expose `app_id`, `title`, `id`, `win:close()` and
+`win:set_opacity(alpha)`.
+
+Actions such as `sand.spawn` and `sand.workspace` are also available at the
+top level of `init.lua`; configuration globals (`sand.style`,
+`sand.animations`, `sand.layout`, `sand.bind`, `sand.on`,
+`sand.register_layout`) may only be set while the file is loading. Calling them
+later raises a Lua error instead of corrupting the live configuration.
+
+## wlr-layer-shell
+
+sandwm creates the `zwlr_layer_shell_v1` global (version 4). Each output has
+four layer stacks:
+
+```
+background  →  bottom  →  windows  →  top  →  overlay
+```
+
+- `background` is typically used by `swaybg`,
+- `bottom` by docks or status programs that should sit under windows,
+- `top` by bars such as waybar,
+- `overlay` by launchers, notification daemons and lock screens.
+
+Each layer surface is configured according to its anchors, margins, desired
+size, `exclusive_zone` and layer. Positive exclusive zones shrink the output's
+`usable_area` (top/bottom/left/right); tiling then happens inside the remaining
+area, so a 30px waybar automatically leaves a 30px strip free. The usable area
+is restored when the surface unmaps or is destroyed.
+
+Keyboard focus:
+
+- `KEYBOARD_INTERACTIVITY_EXCLUSIVE` surfaces receive keyboard focus as soon as
+  they map (fuzzel and similar launchers).
+- `KEYBOARD_INTERACTIVITY_ON_DEMAND` surfaces receive focus when clicked.
+- `KEYBOARD_INTERACTIVITY_NONE` surfaces never take keyboard focus.
+- When a focused layer surface closes, focus returns to the previously focused
+  toplevel (or the workspace's last focused window).
+
+waybar works with its default layer-shell setup (`"layer": "top"`,
+`"exclusive": true`); fuzzel uses the `overlay` layer and keyboard
+interactivity, so it appears above windows and receives typed input. A minimal
+bar with a 30px exclusive zone is exercised in the end-to-end tests: the tiling
+area shrinks from `1256x696` to `1256x666` while the bar is mapped and returns
+to `1256x696` when it closes.
+
+## IPC and `sandctl`
+
+sandwm listens on a Unix domain socket:
+
+```
+$XDG_RUNTIME_DIR/sandwm-<WAYLAND_DISPLAY>.sock
+```
+
+It falls back to `/tmp/sandwm-<WAYLAND_DISPLAY>.sock` when
+`XDG_RUNTIME_DIR` is unset, too long for a Unix socket path, or not writable.
+The chosen path is exported as `SANDWM_SOCKET`, so processes spawned by sandwm
+(including `sand.spawn` children and the `-s` command) inherit it. The socket
+is created with mode `0600` and removed on a clean exit.
+
+Protocol: send one newline-terminated command; the server answers with one JSON
+object and closes the connection.
+
+### `sandctl`
+
+```sh
+SANDWM_SOCKET=/run/user/1000/sandwm-wayland-0.sock sandctl workspaces
+sandctl --socket /tmp/sandwm-wayland-0.sock layout master
+```
+
+Commands:
+
+| Command | Description |
+|---------|-------------|
+| `reload` | reload `init.lua` with safe rollback |
+| `layout <name\|cycle>` | set the active workspace layout, or cycle it |
+| `workspace <1-9>` | switch the active workspace |
+| `workspaces` | JSON state of all nine workspaces |
+| `windows` | JSON list of managed windows |
+| `eval <lua_code>` | evaluate Lua in the live VM and return the first result |
+| `quit` | answer, then cleanly terminate the compositor |
+
+Examples:
+
+```sh
+$ sandctl workspaces
+{"ok":true,"active":1,"workspaces":[{"id":1,"active":true,"layout":"dwindle","window_count":0}, ...]}
+
+$ sandctl windows
+{"ok":true,"windows":[{"id":1,"app_id":"foot","title":"~","workspace":1,"floating":false,"focused":true}]}
+
+$ sandctl eval "return 1 + 2"
+{"ok":true,"result":3}
+
+$ sandctl eval "sand.workspace(3)"
+{"ok":true,"result":null}
+
+$ sandctl layout master
+{"ok":true,"command":"layout","layout":"master"}
+
+$ sandctl quit
+{"ok":true,"command":"quit"}
+```
+
+`sandctl` prints the raw JSON response. It exits `0` when the response has
+`"ok": true` and non-zero on connection errors or `"ok": false` (for example
+an unknown layout or an invalid workspace).
+
+`eval` runs in the active LuaJIT VM. The first return value is converted to
+JSON: `nil` → `null`, booleans and numbers as themselves, strings quoted, and
+tables/functions/userdata through Lua's `tostring()`. Lua errors are returned
+as `{"ok":false,"error":"..."}` without affecting the running VM. Reloads
+requested from inside `eval` are deferred until the call returns.
+
+Any Unix-socket client works too:
+
+```sh
+printf 'windows\n' | socat - UNIX-CONNECT:"$SANDWM_SOCKET"
+```
+
+The `workspaces` schema is convenient for waybar custom modules:
+
+```json
+{
+  "ok": true,
+  "active": 1,
+  "workspaces": [
+    { "id": 1, "active": true, "layout": "master", "window_count": 2 }
+  ]
+}
+```
 
 ## Source layout
 
 ```
-flake.nix        Nix dev shell (Zig, wlroots, Wayland, LuaJIT, ...)
-build.zig        Zig build, wayland-scanner protocol generation, linking
-src/c.zig        single @cImport boundary for all C APIs
-src/main.zig     CLI (-s, -h), compositor lifetime
-src/server.zig   display/backend/renderer/scene/seat, focus policy, arrange()
-src/output.zig   output hotplug, modes, scene outputs, frame rendering
-src/toplevel.zig xdg-shell toplevels/popups, hit testing, focus, move/resize
-src/input.zig    keyboards, pointer cursor, keybindings
-src/workspace.zig nine workspaces: layout state, tiling order, focus restore
-src/layout/types.zig   shared Rect / WindowInfo / Options types
-src/layout/engine.zig  built-in + Lua custom layout dispatch and fallback
-src/layout/master.zig  master-stack calculator
-src/layout/dwindle.zig dwindle calculator
-src/config.zig   config model, style parsers, layout registry
-src/script/      ScriptEngine abstraction, LuaJIT backend, hot-reload runtime
+flake.nix              Nix dev shell (Zig, wlroots, Wayland, LuaJIT, wlr-protocols, ...)
+build.zig              Zig build, protocol generation, sandwm + sandctl + tests
+src/c.zig              single @cImport boundary for all C APIs
+src/main.zig           CLI (-c, -s, -h), compositor lifetime
+src/server.zig         display/backend/renderer/scene/seat, focus policy, arrange()
+src/output.zig         output hotplug, modes, scene outputs, frame rendering
+src/toplevel.zig       xdg-shell toplevels/popups, hit testing, focus, move/resize
+src/layer.zig          wlr-layer-shell surfaces, layers, exclusive zones, focus
+src/input.zig          keyboards, pointer cursor, keybindings
+src/workspace.zig      nine workspaces: layout state, tiling order, focus restore
+src/ipc.zig            Unix socket server, command parsing, JSON dispatch
+src/sandctl.zig        sandctl CLI
+src/layout/            Rect/WindowInfo types, master/dwindle, Lua layout dispatch
+src/config.zig         config model, style/color parsers, layout registry
+src/script/            ScriptEngine abstraction, LuaJIT backend, hot-reload runtime
+src/render/            GLES2 renderer and shader sources
+src/tests.zig          unit tests (config, layouts, animations, layer zones, IPC)
 ```
-
-The module boundaries are intentional. Later phases add:
-
-- **Phase 4**: custom GLES2 render pass (rounded corners, gradients, borders,
-  shadows, blur) and animations, replacing the plain scene-output commit.
-- **Phase 5**: wlr-layer-shell and IPC.
 
 ## Shutdown
 
-`SIGINT` / `SIGTERM` (and `Alt+Escape`) terminate the Wayland event loop. The
-shutdown path disconnects clients, reaps the optional `-s` child, destroys the
-scene, cursor, allocator, renderer, backend and display in wlroots' required
-order, and exits cleanly.
+`SIGINT`, `SIGTERM`, `Alt+Escape` and `sandctl quit` terminate the Wayland
+event loop. The shutdown path disconnects clients, reaps the optional `-s`
+child, destroys layer surfaces and the scene, removes the IPC socket, then
+destroys the cursor, allocator, renderer, backend and display in wlroots'
+required order. `sandctl quit` sends its JSON response before the compositor
+exits, so scripts can rely on a successful reply and exit code.

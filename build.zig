@@ -21,11 +21,7 @@ pub fn build(b: *std.Build) void {
 
     // Generate the xdg-shell protocol bindings at build time. The XML lives in
     // the wayland-protocols package, whose data directory pkg-config knows.
-    const wayland_protocols_dir = std.mem.trim(
-        u8,
-        b.run(&.{ "pkg-config", "--variable=pkgdatadir", "wayland-protocols" }),
-        " \t\r\n",
-    );
+    const wayland_protocols_dir = pkgConfigVariable(b, "wayland-protocols");
     const xdg_shell_xml = b.pathJoin(&.{
         wayland_protocols_dir,
         "stable",
@@ -33,13 +29,44 @@ pub fn build(b: *std.Build) void {
         "xdg-shell.xml",
     });
 
-    const header_step = b.addSystemCommand(&.{ "wayland-scanner", "server-header" });
-    header_step.addArg(xdg_shell_xml);
-    const xdg_shell_header = header_step.addOutputFileArg("xdg-shell-protocol.h");
+    const xdg_shell_header = generateProtocol(
+        b,
+        "server-header",
+        xdg_shell_xml,
+        "xdg-shell-protocol.h",
+    );
+    const xdg_shell_code = generateProtocol(
+        b,
+        "private-code",
+        xdg_shell_xml,
+        "xdg-shell-protocol.c",
+    );
 
-    const code_step = b.addSystemCommand(&.{ "wayland-scanner", "private-code" });
-    code_step.addArg(xdg_shell_xml);
-    const xdg_shell_code = code_step.addOutputFileArg("xdg-shell-protocol.c");
+    // wlroots 0.20 ships `wlr/types/wlr_layer_shell_v1.h` but not the generated
+    // protocol header it includes. wlr-protocols provides the canonical XML.
+    const wlr_protocols_dir = pkgConfigVariable(b, "wlr-protocols");
+    const layer_shell_xml = b.pathJoin(&.{
+        wlr_protocols_dir,
+        "unstable",
+        "wlr-layer-shell-unstable-v1.xml",
+    });
+    const layer_shell_header = generateProtocol(
+        b,
+        "server-header",
+        layer_shell_xml,
+        "wlr-layer-shell-unstable-v1-protocol.h",
+    );
+    const layer_shell_code = generateProtocol(
+        b,
+        "private-code",
+        layer_shell_xml,
+        "wlr-layer-shell-unstable-v1-protocol.c",
+    );
+
+    const protocols = ProtocolSources{
+        .headers = &.{ xdg_shell_header, layer_shell_header },
+        .codes = &.{ xdg_shell_code, layer_shell_code },
+    };
 
     const exe = b.addExecutable(.{
         .name = "sandwm",
@@ -47,9 +74,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureCompile(exe, &system_libraries, xdg_shell_header, xdg_shell_code);
-
+    configureCompile(exe, &system_libraries, protocols);
     b.installArtifact(exe);
+
+    // `sandctl` talks to the running compositor over its Unix socket and only
+    // needs libc + Zig's standard library.
+    const sandctl = b.addExecutable(.{
+        .name = "sandctl",
+        .root_source_file = b.path("src/sandctl.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sandctl.linkLibC();
+    b.installArtifact(sandctl);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -62,24 +99,49 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureCompile(unit_tests, &system_libraries, xdg_shell_header, xdg_shell_code);
+    configureCompile(unit_tests, &system_libraries, protocols);
 
     const run_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 }
 
+const ProtocolSources = struct {
+    headers: []const std.Build.LazyPath,
+    codes: []const std.Build.LazyPath,
+};
+
+fn pkgConfigVariable(b: *std.Build, package: []const u8) []const u8 {
+    return std.mem.trim(
+        u8,
+        b.run(&.{ "pkg-config", "--variable=pkgdatadir", package }),
+        " \t\r\n",
+    );
+}
+
+fn generateProtocol(
+    b: *std.Build,
+    comptime scanner_mode: []const u8,
+    xml_path: []const u8,
+    output_name: []const u8,
+) std.Build.LazyPath {
+    const step = b.addSystemCommand(&.{ "wayland-scanner", scanner_mode });
+    step.addArg(xml_path);
+    return step.addOutputFileArg(output_name);
+}
+
 fn configureCompile(
     compile: *std.Build.Step.Compile,
     system_libraries: []const []const u8,
-    xdg_shell_header: std.Build.LazyPath,
-    xdg_shell_code: std.Build.LazyPath,
+    protocols: ProtocolSources,
 ) void {
     compile.linkLibC();
     for (system_libraries) |lib| compile.linkSystemLibrary(lib);
-    compile.addIncludePath(xdg_shell_header.dirname());
-    compile.addCSourceFile(.{
-        .file = xdg_shell_code,
-        .flags = &.{"-std=c11"},
-    });
+    for (protocols.headers) |header| compile.addIncludePath(header.dirname());
+    for (protocols.codes) |code| {
+        compile.addCSourceFile(.{
+            .file = code,
+            .flags = &.{"-std=c11"},
+        });
+    }
 }

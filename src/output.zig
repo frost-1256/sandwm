@@ -4,6 +4,8 @@
 const std = @import("std");
 const c = @import("c.zig").c;
 const animation = @import("animation.zig");
+const layer_mod = @import("layer.zig");
+const layout_types = @import("layout/types.zig");
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
 const log = server_mod.log;
@@ -12,6 +14,9 @@ pub const Output = struct {
     server: *Server,
     wlr_output: *c.wlr_output,
     scene_output: *c.wlr_scene_output,
+    /// Output rectangle minus layer-shell exclusive zones. Tiling happens here.
+    usable_area: layout_types.Rect = .{},
+    destroying: bool = false,
     last_width: i32 = 0,
     last_height: i32 = 0,
 
@@ -94,6 +99,15 @@ pub fn handleNewOutput(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c
     output.last_width = wlr_output.width;
     output.last_height = wlr_output.height;
 
+    var output_box: c.wlr_box = undefined;
+    c.wlr_output_layout_get_box(server.output_layout, wlr_output, &output_box);
+    output.usable_area = .{
+        .x = output_box.x,
+        .y = output_box.y,
+        .width = output_box.width,
+        .height = output_box.height,
+    };
+
     const name = std.mem.span(@as([*:0]const u8, @ptrCast(wlr_output.name)));
     log(c.WLR_INFO, "sandwm: new output {s} ({d}x{d})", .{
         name,
@@ -101,8 +115,9 @@ pub fn handleNewOutput(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c
         wlr_output.height,
     });
 
-    // New output area: recompute tiles for the active workspace.
-    server.arrange();
+    // New output area: place layer surfaces, then recompute tiles for the
+    // active workspace inside the resulting usable area.
+    server.arrangeLayers();
 }
 
 fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -124,7 +139,8 @@ fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
             gles2.renderOutput(
                 output.wlr_output,
                 server.output_layout,
-                server.scene,
+                server.windows_tree,
+                server.layer_surfaces.items,
                 server.workspaces.active,
                 server.focused,
                 server.runtime.config.style,
@@ -177,7 +193,7 @@ fn handleCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void 
 
     output.last_width = width;
     output.last_height = height;
-    if (width > 0 and height > 0) output.server.arrange();
+    if (width > 0 and height > 0) output.server.arrangeLayers();
 }
 
 fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -189,6 +205,11 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
     c.wl_list_remove(&output.request_state.link);
     c.wl_list_remove(&output.commit.link);
     c.wl_list_remove(&output.destroy.link);
+
+    // Layer surfaces belong to this output; destroy them before the Output
+    // record (and the wlr_output) disappears.
+    output.destroying = true;
+    layer_mod.handleOutputDestroyed(server, output);
 
     for (server.outputs.items, 0..) |item, i| {
         if (item == output) {

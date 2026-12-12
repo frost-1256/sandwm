@@ -45,6 +45,31 @@ pub const ScriptError = error{
     OutOfMemory,
 };
 
+/// Result of evaluating arbitrary Lua code through the IPC `eval` command.
+/// String payloads are allocated with the allocator passed to `eval` and must
+/// be released with `deinit`.
+pub const EvalValue = union(enum) {
+    nil_value,
+    boolean: bool,
+    number: f64,
+    string: []u8,
+};
+
+pub const EvalResult = union(enum) {
+    ok: EvalValue,
+    err: []u8,
+
+    pub fn deinit(self: EvalResult, gpa: std.mem.Allocator) void {
+        switch (self) {
+            .ok => |value| switch (value) {
+                .string => |text| gpa.free(text),
+                else => {},
+            },
+            .err => |message| gpa.free(message),
+        }
+    }
+};
+
 pub const LoadResult = union(enum) {
     ok,
     err: []const u8,
@@ -202,6 +227,11 @@ pub const ScriptEngine = struct {
             opts: LayoutOptions,
             out: []Rect,
         ) ScriptError!usize,
+        eval: *const fn (
+            ptr: *anyopaque,
+            gpa: std.mem.Allocator,
+            source: []const u8,
+        ) ScriptError!EvalResult,
     };
 
     pub const Factory = *const fn (gpa: std.mem.Allocator, host: HostApi) anyerror!ScriptEngine;
@@ -254,5 +284,14 @@ pub const ScriptEngine = struct {
         out: []Rect,
     ) ScriptError!usize {
         return self.vtable.callLayout(self.ptr, ref, area, windows, opts, out);
+    }
+
+    /// Evaluates arbitrary code in the live VM (used by `sandctl eval`).
+    pub fn eval(
+        self: ScriptEngine,
+        gpa: std.mem.Allocator,
+        source: []const u8,
+    ) ScriptError!EvalResult {
+        return self.vtable.eval(self.ptr, gpa, source);
     }
 };

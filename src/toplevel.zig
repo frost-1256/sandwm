@@ -86,7 +86,7 @@ pub fn handleNewToplevel(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(
         .has_custom_opacity = false,
     };
 
-    const scene_tree = c.wlr_scene_xdg_surface_create(&server.scene.tree, xdg_surface);
+    const scene_tree = c.wlr_scene_xdg_surface_create(server.windows_tree, xdg_surface);
     if (scene_tree == null) {
         log(c.WLR_ERROR, "sandwm: failed to add toplevel to the scene graph", .{});
         server.gpa.destroy(toplevel);

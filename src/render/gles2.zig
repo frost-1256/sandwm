@@ -10,6 +10,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const animation = @import("../animation.zig");
 const config_mod = @import("../config.zig");
+const layer_mod = @import("../layer.zig");
 const shaders = @import("shaders.zig");
 const toplevel_mod = @import("../toplevel.zig");
 
@@ -427,7 +428,8 @@ pub const Gles2Renderer = struct {
         self: *Gles2Renderer,
         wlr_output: *c.wlr_output,
         output_layout: *c.wlr_output_layout,
-        scene: *c.wlr_scene,
+        windows_tree: *c.wlr_scene_tree,
+        layers: []const *layer_mod.LayerSurface,
         active_workspace: u32,
         focused_toplevel: ?*Toplevel,
         style: StyleConfig,
@@ -468,7 +470,7 @@ pub const Gles2Renderer = struct {
         defer visible.deinit(self.gpa);
 
         var any_translucent = false;
-        const head = &scene.tree.children;
+        const head = &windows_tree.children;
         var link = head.next;
         while (link != null and link != head) : (link = link.*.next) {
             const link_ptr: *c.wl_list = @ptrCast(link.?);
@@ -504,8 +506,19 @@ pub const Gles2Renderer = struct {
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
         c.glViewport(0, 0, fb_w, fb_h);
 
-        // 1. Background (solid or gradient).
+        // 1. Background (solid or gradient), then BACKGROUND/BOTTOM layer
+        // surfaces (wallpapers, docks, status bars below windows).
         self.drawBackground(&proj, eff_w, eff_h, style.background);
+        self.drawLayerSurfaces(
+            wlr_output,
+            layers,
+            out_box,
+            &proj,
+            time_sec,
+            now_ts,
+            layer_mod.LAYER_BACKGROUND,
+            layer_mod.LAYER_BOTTOM,
+        );
 
         // 2. Windows (bottom-to-top): shadow -> backdrop blur -> surface/subsurfaces -> border.
         const out_x_f: f32 = @floatFromInt(out_box.x);
@@ -588,7 +601,25 @@ pub const Gles2Renderer = struct {
             c.glViewport(0, 0, fb_w, fb_h);
             c.glDisable(c.GL_BLEND);
             self.drawBlit(bufs.scene_tex, @floatFromInt(fb_w), @floatFromInt(fb_h));
+
+            // Layers above windows are not blurred: draw them onto the
+            // output buffer after the blit.
+            c.glEnable(c.GL_BLEND);
+            c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
         }
+
+        // 4. TOP/OVERLAY layer surfaces (bars above windows, launchers,
+        // notifications). The cursor is added by the caller afterwards.
+        self.drawLayerSurfaces(
+            wlr_output,
+            layers,
+            out_box,
+            &proj,
+            time_sec,
+            now_ts,
+            layer_mod.LAYER_TOP,
+            layer_mod.LAYER_OVERLAY,
+        );
 
         // Restore clean GL state for `wlr_output_add_software_cursors_to_render_pass`.
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
@@ -860,7 +891,112 @@ pub const Gles2Renderer = struct {
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
         c.glBindTexture(attribs.target, 0);
     }
+
+    /// Draws mapped layer surfaces of `wlr_output` whose layer index is in
+    /// `[first_layer, last_layer]`. Positions come from the layer scene tree,
+    /// which is kept up to date by wlroots' scene layer-shell helper.
+    fn drawLayerSurfaces(
+        self: *Gles2Renderer,
+        wlr_output: *c.wlr_output,
+        layers: []const *layer_mod.LayerSurface,
+        out_box: c.wlr_box,
+        proj: *const [9]f32,
+        time_sec: f32,
+        now_ts: c.timespec,
+        first_layer: usize,
+        last_layer: usize,
+    ) void {
+        const out_x: f32 = @floatFromInt(out_box.x);
+        const out_y: f32 = @floatFromInt(out_box.y);
+
+        for (layers) |ls| {
+            if (!ls.mapped) continue;
+            if (ls.output.wlr_output != wlr_output) continue;
+            const layer_index = ls.layerIndex();
+            if (layer_index < first_layer or layer_index > last_layer) continue;
+
+            const node = &ls.scene_layer.tree.*.node;
+            var ctx = LayerDrawCtx{
+                .renderer = self,
+                .proj = proj,
+                .root_x = @as(f32, @floatFromInt(node.x)) - out_x,
+                .root_y = @as(f32, @floatFromInt(node.y)) - out_y,
+                .time_sec = time_sec,
+                .now_ts = now_ts,
+            };
+            c.wlr_layer_surface_v1_for_each_surface(
+                ls.wlr_layer_surface,
+                drawLayerSurfaceCallback,
+                &ctx,
+            );
+        }
+    }
 };
+
+const LayerDrawCtx = struct {
+    renderer: *Gles2Renderer,
+    proj: *const [9]f32,
+    root_x: f32,
+    root_y: f32,
+    time_sec: f32,
+    now_ts: c.timespec,
+};
+
+fn drawLayerSurfaceCallback(
+    surface_c: ?*c.wlr_surface,
+    sx: c_int,
+    sy: c_int,
+    user_data: ?*anyopaque,
+) callconv(.c) void {
+    const surface: *c.wlr_surface = @ptrCast(surface_c orelse return);
+    const ctx: *LayerDrawCtx = @ptrCast(@alignCast(user_data orelse return));
+
+    c.wlr_surface_send_frame_done(surface, &ctx.now_ts);
+
+    const texture_c = c.wlr_surface_get_texture(surface) orelse return;
+    const texture: *c.wlr_texture = @ptrCast(texture_c);
+    if (!c.wlr_texture_is_gles2(texture)) return;
+
+    var attribs: c.wlr_gles2_texture_attribs = undefined;
+    c.wlr_gles2_texture_get_attribs(texture, &attribs);
+    if (attribs.tex == 0) return;
+
+    var src_box: c.wlr_fbox = undefined;
+    c.wlr_surface_get_buffer_source_box(surface, &src_box);
+
+    const tex_w: f32 = if (texture.width > 0) @floatFromInt(texture.width) else 1.0;
+    const tex_h: f32 = if (texture.height > 0) @floatFromInt(texture.height) else 1.0;
+    const tex_u0: f32 = @floatCast(src_box.x / tex_w);
+    const tex_v0: f32 = @floatCast(src_box.y / tex_h);
+    const tex_du: f32 = if (src_box.width > 0.0) @floatCast(src_box.width / tex_w) else 1.0;
+    const tex_dv: f32 = if (src_box.height > 0.0) @floatCast(src_box.height / tex_h) else 1.0;
+
+    const surf_w: f32 = @floatFromInt(@max(surface.current.width, 1));
+    const surf_h: f32 = @floatFromInt(@max(surface.current.height, 1));
+    const dst = RectF{
+        .x = ctx.root_x + @as(f32, @floatFromInt(sx)),
+        .y = ctx.root_y + @as(f32, @floatFromInt(sy)),
+        .width = surf_w,
+        .height = surf_h,
+    };
+
+    ctx.renderer.drawSurfaceTexture(
+        ctx.proj,
+        attribs,
+        dst,
+        tex_u0,
+        tex_v0,
+        tex_du,
+        tex_dv,
+        0.0,
+        1.0,
+        null,
+        0.0,
+        false,
+        ctx.time_sec,
+        false,
+    );
+}
 
 const SurfaceDrawCtx = struct {
     renderer: *Gles2Renderer,
@@ -1134,8 +1270,8 @@ pub fn buildOutputProjection(
 
     // Column-major 3x3: M_ndc * [sx 0 -1; 0 sy -1; 0 0 1]
     return .{
-        t[0] * sx, t[2] * sx, 0.0,
-        t[1] * sy, t[3] * sy, 0.0,
+        t[0] * sx,    t[2] * sx,    0.0,
+        t[1] * sy,    t[3] * sy,    0.0,
         -t[0] - t[1], -t[2] - t[3], 1.0,
     };
 }

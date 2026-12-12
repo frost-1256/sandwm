@@ -13,6 +13,8 @@ const Color = config_mod.Color;
 const BorderColor = config_mod.BorderColor;
 const BuiltinEasing = config_mod.BuiltinEasing;
 const CallbackRef = engine_mod.CallbackRef;
+const EvalResult = engine_mod.EvalResult;
+const EvalValue = engine_mod.EvalValue;
 const HookEvent = engine_mod.HookEvent;
 const HostApi = engine_mod.HostApi;
 const LoadResult = engine_mod.LoadResult;
@@ -97,6 +99,7 @@ pub const LuaJitEngine = struct {
         .callHook = vtCallHook,
         .callEasing = vtCallEasing,
         .callLayout = vtCallLayout,
+        .eval = vtEval,
     };
 
     fn vtDeinit(ptr: *anyopaque) void {
@@ -150,6 +153,11 @@ pub const LuaJitEngine = struct {
     ) ScriptError!usize {
         const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
         return self.callLayout(ref, area, windows, opts, out);
+    }
+
+    fn vtEval(ptr: *anyopaque, gpa: std.mem.Allocator, source: []const u8) ScriptError!EvalResult {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.eval(gpa, source);
     }
 
     pub fn loadFile(
@@ -361,6 +369,28 @@ pub const LuaJitEngine = struct {
         return windows.len;
     }
 
+    /// Evaluates arbitrary Lua code in the live VM (`sandctl eval`).
+    ///
+    /// The first returned value is converted to an `EvalValue`; scripts that
+    /// return nothing produce `.nil_value`. Any Lua error is returned as
+    /// `EvalResult.err` with the message allocated from `gpa`.
+    pub fn eval(self: *LuaJitEngine, gpa: std.mem.Allocator, source: []const u8) ScriptError!EvalResult {
+        const L = self.L;
+        const errfunc_idx = pushTracebackHandler(L);
+        defer lua.lua_settop(L, errfunc_idx - 1);
+
+        if (lua.luaL_loadbuffer(L, source.ptr, source.len, "=sandctl") != 0) {
+            return .{ .err = try dupLuaError(L, gpa) };
+        }
+        if (lua.lua_pcall(L, 0, lua.LUA_MULTRET, errfunc_idx) != 0) {
+            return .{ .err = try dupLuaError(L, gpa) };
+        }
+
+        const result_count = lua.lua_gettop(L) - errfunc_idx;
+        if (result_count <= 0) return .{ .ok = .nil_value };
+        return .{ .ok = try dupEvalValue(L, gpa, errfunc_idx + 1) };
+    }
+
     fn prependPackagePath(self: *LuaJitEngine, dir: []const u8) void {
         const L = self.L;
         lua.lua_getfield(L, lua.LUA_GLOBALSINDEX, "package");
@@ -512,6 +542,49 @@ fn copyErrorMsg(error_buf: []u8, msg: []const u8) []const u8 {
     const n = @min(error_buf.len, msg.len);
     @memcpy(error_buf[0..n], msg[0..n]);
     return error_buf[0..n];
+}
+
+/// Copies the Lua error message at the top of the stack into `gpa` memory.
+fn dupLuaError(L: *lua.lua_State, gpa: std.mem.Allocator) ScriptError![]u8 {
+    var len: usize = 0;
+    const ptr = lua.lua_tolstring(L, -1, &len);
+    const text = if (ptr != null) ptr[0..len] else "unknown lua error";
+    return gpa.dupe(u8, text);
+}
+
+/// Converts the Lua value at `idx` to an `EvalValue`, copying strings.
+fn dupEvalValue(L: *lua.lua_State, gpa: std.mem.Allocator, idx: c_int) ScriptError!EvalValue {
+    switch (lua.lua_type(L, idx)) {
+        lua.LUA_TNIL => return .nil_value,
+        lua.LUA_TBOOLEAN => return .{ .boolean = lua.lua_toboolean(L, idx) != 0 },
+        lua.LUA_TNUMBER => {
+            const value = lua.lua_tonumber(L, idx);
+            if (std.math.isNan(value)) {
+                return .{ .string = try gpa.dupe(u8, "nan") };
+            }
+            if (std.math.isInf(value)) {
+                return .{ .string = try gpa.dupe(u8, if (value > 0) "inf" else "-inf") };
+            }
+            return .{ .number = value };
+        },
+        lua.LUA_TSTRING => {
+            const text = luaToSlice(L, idx) orelse "";
+            return .{ .string = try gpa.dupe(u8, text) };
+        },
+        else => {
+            // Tables, functions and userdata: use Lua's tostring().
+            lua.lua_getfield(L, lua.LUA_GLOBALSINDEX, "tostring");
+            lua.lua_pushvalue(L, idx);
+            if (lua.lua_pcall(L, 1, 1, 0) != 0) {
+                luaPop(L, 1);
+                return error.ScriptExecutionFailed;
+            }
+            const text = luaToSlice(L, -1) orelse "";
+            const duped = try gpa.dupe(u8, text);
+            luaPop(L, 1);
+            return .{ .string = duped };
+        },
+    }
 }
 
 fn popLuaError(L: *lua.lua_State, error_buf: []u8) []const u8 {
