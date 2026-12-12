@@ -85,7 +85,7 @@ sand.animations = {
 -- ============================================================================
 
 sand.bind("alt", "Return", function()
-    sand.spawn("foot")
+    sand.spawn("odango")
 end)
 
 sand.bind("alt", "q", function()
@@ -177,7 +177,7 @@ end
 -- ============================================================================
 
 sand.on("window_open", function(win)
-    if win.app_id == "foot" or win.app_id == "Alacritty" then
+    if win.app_id == "odango" or win.app_id == "foot" or win.app_id == "Alacritty" then
         win:set_opacity(0.95)
     end
     -- X11 utility windows are auto-floated by sandwm; explicit control is

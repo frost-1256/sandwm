@@ -115,11 +115,11 @@ sandwm appears as a regular window:
 
 ```sh
 nix develop -c zig build
-./zig-out/bin/sandwm -c examples/init.lua -s foot
+./zig-out/bin/sandwm -c examples/init.lua -s odango
 ```
 
 `-s` starts a command with `WAYLAND_DISPLAY` pointing at the new compositor, so
-`foot` (or any other terminal) becomes the first client. You can also start
+`odango` (or any other terminal) becomes the first client. You can also start
 sandwm alone and launch clients with `Alt+Return`:
 
 ```sh
@@ -157,7 +157,7 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman \
 
 | Keys | Action |
 |------|--------|
-| `Alt+Return` | spawn `foot` |
+| `Alt+Return` | spawn `odango` |
 | `Alt+Escape` | quit sandwm |
 | `Alt+Q` | close the focused window |
 | `Alt+Tab` / `Alt+Shift+Tab` | focus next / previous window |
@@ -383,7 +383,7 @@ count, or malformed rectangle is logged and the layout engine falls back to
 ### `sand.bind`
 
 ```lua
-sand.bind("alt", "Return", function() sand.spawn("foot") end)
+sand.bind("alt", "Return", function() sand.spawn("odango") end)
 sand.bind({ "alt", "shift" }, "q", function() sand.quit() end)
 ```
 

@@ -340,7 +340,7 @@ test "1b. Modifier, keysym, and default config parsing" {
     defer cfg.deinit();
 
     // Default config includes Phase 1 keybindings: Alt+Escape, Alt+Q, Alt+Tab
-    try std.testing.expectEqual(@as(usize, 3), cfg.keybinds.items.len);
+    try std.testing.expectEqual(@as(usize, 4), cfg.keybinds.items.len);
     try std.testing.expectEqualStrings("dwindle", cfg.layout.default_layout);
 }
 
@@ -417,7 +417,7 @@ test "2. Load examples/init.lua with LuaJIT engine and verify hooks/keybinds/lay
     rt.fireHook(.window_open, host.win_id);
     try std.testing.expectApproxEqAbs(@as(f32, 0.95), host.win_opacity, 0.001);
 
-    // Trigger Alt+Return keybind -> examples/init.lua calls sand.spawn("foot")
+    // Trigger Alt+Return keybind -> examples/init.lua calls sand.spawn("odango")
     const alt_return_mods: u32 = @intCast(c.WLR_MODIFIER_ALT);
     const return_sym: c.xkb_keysym_t = @intCast(c.XKB_KEY_Return);
     var invoked = false;
@@ -429,7 +429,7 @@ test "2. Load examples/init.lua with LuaJIT engine and verify hooks/keybinds/lay
         }
     }
     try std.testing.expect(invoked);
-    try std.testing.expectEqualStrings("foot", host.last_spawn_shell[0..host.last_spawn_shell_len]);
+    try std.testing.expectEqualStrings("odango", host.last_spawn_shell[0..host.last_spawn_shell_len]);
 }
 
 test "3. Custom Lua easing function evalEasing(t)" {

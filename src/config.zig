@@ -325,6 +325,7 @@ pub const BuiltinAction = enum {
     focus_next,
     focus_prev,
     close_focused,
+    spawn_terminal,
 };
 
 pub const KeybindAction = union(enum) {
@@ -406,6 +407,7 @@ pub const Config = struct {
         errdefer cfg.deinit();
 
         const alt: u32 = @intCast(c.WLR_MODIFIER_ALT);
+        try cfg.addKeybind(alt, @intCast(c.XKB_KEY_Return), .{ .builtin = .spawn_terminal });
         try cfg.addKeybind(alt, @intCast(c.XKB_KEY_Escape), .{ .builtin = .quit });
         try cfg.addKeybind(alt, @intCast(c.XKB_KEY_q), .{ .builtin = .close_focused });
         try cfg.addKeybind(alt, @intCast(c.XKB_KEY_Tab), .{ .builtin = .focus_next });

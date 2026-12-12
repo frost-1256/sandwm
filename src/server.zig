@@ -1314,6 +1314,7 @@ pub const Server = struct {
             .focus_next => self.cycleFocus(),
             .focus_prev => self.cycleFocusPrev(),
             .close_focused => self.closeFocused(),
+            .spawn_terminal => spawnDetached(self.gpa, &.{"odango"}),
         }
     }
 
