@@ -54,6 +54,33 @@ sand.animations = {
 }
 
 -- ============================================================================
+-- Xwayland (xwayland-satellite)
+--
+-- sandwm stays Wayland-only; enabling this starts xwayland-satellite and
+-- exports DISPLAY so X11 applications (Steam, games, Java apps, dialogs, ...)
+-- work through the compositor. `display` is optional: when omitted the first
+-- free `:0`, `:1`, ... is selected automatically.
+-- ============================================================================
+
+-- sand.xwayland = true
+-- sand.xwayland = {
+--     enabled = true,
+--     binary = "xwayland-satellite",
+--     display = ":0",
+-- }
+
+-- Environment variables apply to every process spawned afterwards. Use
+-- sand.setenv(key, nil) to unset one again.
+-- sand.setenv("MOZ_ENABLE_WAYLAND", "0")
+-- sand.setenv("GDK_SCALE", "1")
+
+-- sand.spawn_once runs exactly once per compositor session: hot reloads do not
+-- restart bars/wallpaper daemons. sand.spawn is used for normal launch actions.
+-- sand.spawn_once("waybar")
+-- sand.spawn_once("swaybg -i ~/Pictures/wallpaper.png")
+-- sand.spawn_once({ "quickshell", "-p", "noctalia" })
+
+-- ============================================================================
 -- Keybindings
 -- ============================================================================
 
@@ -129,6 +156,11 @@ sand.bind("alt", "space", function()
     sand.toggle_floating()
 end)
 
+-- Fullscreen (full output, above bars/docks)
+sand.bind("alt", "f", function()
+    sand.toggle_fullscreen()
+end)
+
 -- Workspaces: alt+1..9 switches, alt+shift+1..9 moves the focused window
 for i = 1, 9 do
     sand.bind("alt", tostring(i), function()
@@ -148,6 +180,10 @@ sand.on("window_open", function(win)
     if win.app_id == "foot" or win.app_id == "Alacritty" then
         win:set_opacity(0.95)
     end
+    -- X11 utility windows are auto-floated by sandwm; explicit control is
+    -- also available:
+    -- win:set_floating(true)
+    -- win:set_fullscreen(true)
 end)
 
 sand.on("config_reload", function()

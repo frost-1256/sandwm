@@ -43,6 +43,7 @@
               pkgs.mesa
               pkgs.libGL
               pkgs.luajit
+              pkgs.xwayland-satellite
               pkgs.pkg-config
               pkgs.git
             ];

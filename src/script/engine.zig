@@ -85,6 +85,9 @@ pub const HostApi = struct {
         reload: *const fn (ctx: *anyopaque) void,
         spawnShell: *const fn (ctx: *anyopaque, cmd: []const u8) void,
         spawnArgv: *const fn (ctx: *anyopaque, argv: []const []const u8) void,
+        spawnOnceShell: *const fn (ctx: *anyopaque, cmd: []const u8) void,
+        spawnOnceArgv: *const fn (ctx: *anyopaque, argv: []const []const u8) void,
+        setenv: *const fn (ctx: *anyopaque, key: []const u8, value: ?[]const u8) void,
         focusNext: *const fn (ctx: *anyopaque) void,
         focusPrev: *const fn (ctx: *anyopaque) void,
         closeFocused: *const fn (ctx: *anyopaque) void,
@@ -92,6 +95,9 @@ pub const HostApi = struct {
         getWindowTitle: *const fn (ctx: *anyopaque, window_id: u64) []const u8,
         closeWindow: *const fn (ctx: *anyopaque, window_id: u64) void,
         setWindowOpacity: *const fn (ctx: *anyopaque, window_id: u64, alpha: f32) void,
+        setWindowFloating: *const fn (ctx: *anyopaque, window_id: u64, floating: bool) void,
+        setWindowFullscreen: *const fn (ctx: *anyopaque, window_id: u64, fullscreen: bool) void,
+        toggleFullscreen: *const fn (ctx: *anyopaque) void,
         log: *const fn (ctx: *anyopaque, level: LogLevel, msg: []const u8) void,
 
         // Layout / workspace actions (Phase 3).
@@ -123,6 +129,18 @@ pub const HostApi = struct {
         self.vtable.spawnArgv(self.ctx, argv);
     }
 
+    pub fn spawnOnceShell(self: HostApi, cmd: []const u8) void {
+        self.vtable.spawnOnceShell(self.ctx, cmd);
+    }
+
+    pub fn spawnOnceArgv(self: HostApi, argv: []const []const u8) void {
+        self.vtable.spawnOnceArgv(self.ctx, argv);
+    }
+
+    pub fn setenv(self: HostApi, key: []const u8, value: ?[]const u8) void {
+        self.vtable.setenv(self.ctx, key, value);
+    }
+
     pub fn focusNext(self: HostApi) void {
         self.vtable.focusNext(self.ctx);
     }
@@ -149,6 +167,18 @@ pub const HostApi = struct {
 
     pub fn setWindowOpacity(self: HostApi, window_id: u64, alpha: f32) void {
         self.vtable.setWindowOpacity(self.ctx, window_id, alpha);
+    }
+
+    pub fn setWindowFloating(self: HostApi, window_id: u64, floating: bool) void {
+        self.vtable.setWindowFloating(self.ctx, window_id, floating);
+    }
+
+    pub fn setWindowFullscreen(self: HostApi, window_id: u64, fullscreen: bool) void {
+        self.vtable.setWindowFullscreen(self.ctx, window_id, fullscreen);
+    }
+
+    pub fn toggleFullscreen(self: HostApi) void {
+        self.vtable.toggleFullscreen(self.ctx);
     }
 
     pub fn log(self: HostApi, level: LogLevel, msg: []const u8) void {

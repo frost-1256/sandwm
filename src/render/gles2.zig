@@ -570,79 +570,22 @@ pub const Gles2Renderer = struct {
         );
 
         // 2. Windows (bottom-to-top): shadow -> backdrop blur -> surface/subsurfaces -> border.
-        const out_x_f: f32 = @floatFromInt(out_box.x);
-        const out_y_f: f32 = @floatFromInt(out_box.y);
-        const bw: f32 = @floatFromInt(@max(style.border_width, 0));
-        const shadow_pad: f32 = if (style.shadow.enabled) style.shadow.range + @max(@abs(style.shadow.offset_x), @abs(style.shadow.offset_y)) else 0.0;
-        const cull_pad = @max(shadow_pad, bw);
-
         for (visible.items) |t| {
-            const geo = t.anim.current_geo;
-            if (geo.width <= 0.5 or geo.height <= 0.5) continue;
-
-            const wx = geo.x - out_x_f;
-            const wy = geo.y - out_y_f;
-            const ww = geo.width;
-            const wh = geo.height;
-
-            if (wx + ww + cull_pad < 0.0 or wy + wh + cull_pad < 0.0 or
-                wx - cull_pad > eff_w or wy - cull_pad > eff_h)
-            {
-                continue;
-            }
-
-            const eff_op = std.math.clamp(t.anim.current_opacity, 0.0, 1.0);
-            const radius = @min(style.border_radius, @min(ww, wh) * 0.5);
-            const is_focused = focused_toplevel == t;
-
-            // 2a. Drop shadow.
-            if (style.shadow.enabled and style.shadow.range > 0.0 and style.shadow.color.a > 0.001) {
-                self.drawShadow(&proj, wx, wy, ww, wh, radius, eff_op, style.shadow);
-            }
-
-            // 2b. Dual Kawase backdrop blur for translucent windows.
-            if (blur_bufs) |bufs| {
-                if (eff_op < 0.999 and self.blur_down_prog.id != 0 and self.blur_up_prog.id != 0 and self.rounded_blur_prog.id != 0) {
-                    const blurred_tex = self.runDualKawaseBlur(bufs, style.blur.radius);
-                    c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
-                    c.glViewport(0, 0, fb_w, fb_h);
-                    c.glEnable(c.GL_BLEND);
-                    c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-                    self.drawRoundedBlur(
-                        &proj,
-                        blurred_tex,
-                        @floatFromInt(fb_w),
-                        @floatFromInt(fb_h),
-                        wx,
-                        wy,
-                        ww,
-                        wh,
-                        radius,
-                    );
-                }
-            }
-
-            // 2c. Window root surface + subsurfaces + popups.
-            var surface_ctx = SurfaceDrawCtx{
-                .renderer = self,
-                .wlr_output = wlr_output,
-                .proj = &proj,
-                .root_surface = t.wlr_surface,
-                .xdg_geo = t.xdg_surface.geometry,
-                .win_rect = .{ .x = wx, .y = wy, .width = ww, .height = wh },
-                .radius = radius,
-                .opacity = eff_op,
-                .time_sec = time_sec,
-                .is_focused = is_focused,
-                .now_ts = now_ts,
-            };
-            c.wlr_xdg_surface_for_each_surface(t.xdg_surface, drawSurfaceCallback, &surface_ctx);
-
-            // 2d. Gradient border.
-            if (bw > 0.0) {
-                const border_paint = if (is_focused) style.border_active else style.border_inactive;
-                self.drawBorder(&proj, wx, wy, ww, wh, bw, radius, eff_op, border_paint);
-            }
+            if (t.fullscreen) continue;
+            self.drawToplevelWindow(
+                wlr_output,
+                &proj,
+                out_box,
+                t,
+                focused_toplevel,
+                style,
+                blur_bufs,
+                target_fbo,
+                fb_w,
+                fb_h,
+                time_sec,
+                now_ts,
+            );
         }
 
         // 3. Blit offscreen blurred scene buffer back to the output swapchain FBO.
@@ -658,8 +601,7 @@ pub const Gles2Renderer = struct {
             c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
         }
 
-        // 4. TOP/OVERLAY layer surfaces (bars above windows, launchers,
-        // notifications). The cursor is added by the caller afterwards.
+        // 4. TOP layer surfaces (bars) sit above normal windows.
         self.drawLayerSurfaces(
             wlr_output,
             layers,
@@ -668,6 +610,29 @@ pub const Gles2Renderer = struct {
             time_sec,
             now_ts,
             layer_mod.LAYER_TOP,
+            layer_mod.LAYER_TOP,
+        );
+
+        // 5. Fullscreen windows cover the output above TOP layers, but stay
+        // below OVERLAY (launchers/notifications) and the session lock.
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
+        c.glViewport(0, 0, fb_w, fb_h);
+        c.glEnable(c.GL_BLEND);
+        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+        for (visible.items) |t| {
+            if (!t.fullscreen) continue;
+            self.drawFullscreenToplevel(wlr_output, &proj, out_box, t, focused_toplevel, time_sec, now_ts);
+        }
+
+        // 6. OVERLAY layer surfaces (launchers, notifications).
+        self.drawLayerSurfaces(
+            wlr_output,
+            layers,
+            out_box,
+            &proj,
+            time_sec,
+            now_ts,
+            layer_mod.LAYER_OVERLAY,
             layer_mod.LAYER_OVERLAY,
         );
 
@@ -682,6 +647,135 @@ pub const Gles2Renderer = struct {
         c.glActiveTexture(c.GL_TEXTURE0);
         c.glBindTexture(c.GL_TEXTURE_2D, 0);
         c.glUseProgram(0);
+    }
+
+    fn drawToplevelWindow(
+        self: *Gles2Renderer,
+        wlr_output: *c.wlr_output,
+        proj: *const [9]f32,
+        out_box: c.wlr_box,
+        t: *Toplevel,
+        focused_toplevel: ?*Toplevel,
+        style: StyleConfig,
+        blur_bufs: ?*OutputBlurBuffers,
+        target_fbo: c.GLuint,
+        fb_w: i32,
+        fb_h: i32,
+        time_sec: f32,
+        now_ts: c.timespec,
+    ) void {
+        const geo = t.anim.current_geo;
+        if (geo.width <= 0.5 or geo.height <= 0.5) return;
+
+        const out_x_f: f32 = @floatFromInt(out_box.x);
+        const out_y_f: f32 = @floatFromInt(out_box.y);
+        const wx = geo.x - out_x_f;
+        const wy = geo.y - out_y_f;
+        const ww = geo.width;
+        const wh = geo.height;
+        const eff_w: f32 = @floatFromInt(out_box.width);
+        const eff_h: f32 = @floatFromInt(out_box.height);
+
+        const bw: f32 = @floatFromInt(@max(style.border_width, 0));
+        const shadow_pad: f32 = if (style.shadow.enabled)
+            style.shadow.range + @max(@abs(style.shadow.offset_x), @abs(style.shadow.offset_y))
+        else
+            0.0;
+        const cull_pad = @max(shadow_pad, bw);
+        if (wx + ww + cull_pad < 0.0 or wy + wh + cull_pad < 0.0 or
+            wx - cull_pad > eff_w or wy - cull_pad > eff_h)
+        {
+            return;
+        }
+
+        const eff_op = std.math.clamp(t.anim.current_opacity, 0.0, 1.0);
+        const radius = @min(style.border_radius, @min(ww, wh) * 0.5);
+        const is_focused = focused_toplevel == t;
+
+        // 2a. Drop shadow.
+        if (style.shadow.enabled and style.shadow.range > 0.0 and style.shadow.color.a > 0.001) {
+            self.drawShadow(proj, wx, wy, ww, wh, radius, eff_op, style.shadow);
+        }
+
+        // 2b. Dual Kawase backdrop blur for translucent windows.
+        if (blur_bufs) |bufs| {
+            if (eff_op < 0.999 and self.blur_down_prog.id != 0 and self.blur_up_prog.id != 0 and self.rounded_blur_prog.id != 0) {
+                const blurred_tex = self.runDualKawaseBlur(bufs, style.blur.radius);
+                c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
+                c.glViewport(0, 0, fb_w, fb_h);
+                c.glEnable(c.GL_BLEND);
+                c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+                self.drawRoundedBlur(
+                    proj,
+                    blurred_tex,
+                    @floatFromInt(fb_w),
+                    @floatFromInt(fb_h),
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    radius,
+                );
+            }
+        }
+
+        // 2c. Window root surface + subsurfaces + popups.
+        var surface_ctx = SurfaceDrawCtx{
+            .renderer = self,
+            .wlr_output = wlr_output,
+            .proj = proj,
+            .root_surface = t.wlr_surface,
+            .xdg_geo = t.xdg_surface.geometry,
+            .win_rect = .{ .x = wx, .y = wy, .width = ww, .height = wh },
+            .radius = radius,
+            .opacity = eff_op,
+            .time_sec = time_sec,
+            .is_focused = is_focused,
+            .now_ts = now_ts,
+        };
+        c.wlr_xdg_surface_for_each_surface(t.xdg_surface, drawSurfaceCallback, &surface_ctx);
+
+        // 2d. Gradient border.
+        if (bw > 0.0) {
+            const border_paint = if (is_focused) style.border_active else style.border_inactive;
+            self.drawBorder(proj, wx, wy, ww, wh, bw, radius, eff_op, border_paint);
+        }
+    }
+
+    /// Fullscreen windows are drawn after TOP layers: square corners, no
+    /// border and no shadow, covering the complete output.
+    fn drawFullscreenToplevel(
+        self: *Gles2Renderer,
+        wlr_output: *c.wlr_output,
+        proj: *const [9]f32,
+        out_box: c.wlr_box,
+        t: *Toplevel,
+        focused_toplevel: ?*Toplevel,
+        time_sec: f32,
+        now_ts: c.timespec,
+    ) void {
+        const geo = t.anim.current_geo;
+        if (geo.width <= 0.5 or geo.height <= 0.5) return;
+
+        const out_x_f: f32 = @floatFromInt(out_box.x);
+        const out_y_f: f32 = @floatFromInt(out_box.y);
+        const wx = geo.x - out_x_f;
+        const wy = geo.y - out_y_f;
+
+        var surface_ctx = SurfaceDrawCtx{
+            .renderer = self,
+            .wlr_output = wlr_output,
+            .proj = proj,
+            .root_surface = t.wlr_surface,
+            .xdg_geo = t.xdg_surface.geometry,
+            .win_rect = .{ .x = wx, .y = wy, .width = geo.width, .height = geo.height },
+            .radius = 0.0,
+            .opacity = std.math.clamp(t.anim.current_opacity, 0.0, 1.0),
+            .time_sec = time_sec,
+            .is_focused = focused_toplevel == t,
+            .now_ts = now_ts,
+        };
+        c.wlr_xdg_surface_for_each_surface(t.xdg_surface, drawSurfaceCallback, &surface_ctx);
     }
 
     fn drawBackground(

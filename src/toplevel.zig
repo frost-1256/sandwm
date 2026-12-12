@@ -24,6 +24,10 @@ pub const Toplevel = struct {
     workspace: u32 = 1,
     /// Floating windows are excluded from tiling.
     floating: bool = false,
+    /// Fullscreen windows cover the whole output and draw above TOP layers.
+    fullscreen: bool = false,
+    /// State captured when entering fullscreen, restored when leaving it.
+    fullscreen_restore: ?FullscreenRestore = null,
     /// Target rectangle produced by the layout engine.
     target_geo: layout_types.Rect = .{},
     /// Per-window geometry & opacity animation state.
@@ -54,6 +58,41 @@ pub const Toplevel = struct {
         return if (is_focused) style.opacity_active else style.opacity_inactive;
     }
 };
+
+pub const FullscreenRestore = struct {
+    floating: bool,
+    target_geo: layout_types.Rect,
+    scene_x: i32,
+    scene_y: i32,
+};
+
+/// Decides whether a newly mapped toplevel should float automatically.
+///
+/// X11 dialogs report a parent toplevel; Steam/settings dialogs and similar
+/// fixed-size utility windows advertise identical non-zero min/max sizes.
+pub fn shouldAutoFloat(
+    has_parent: bool,
+    min_width: i32,
+    max_width: i32,
+    min_height: i32,
+    max_height: i32,
+) bool {
+    if (has_parent) return true;
+    if (min_width <= 0 or min_height <= 0) return false;
+    return min_width == max_width and min_height == max_height;
+}
+
+/// Centers a `width` x `height` window inside `area`, clamping it to fit.
+pub fn centeredRect(area: layout_types.Rect, width: i32, height: i32) layout_types.Rect {
+    const w = std.math.clamp(width, 1, @max(area.width, 1));
+    const h = std.math.clamp(height, 1, @max(area.height, 1));
+    return .{
+        .x = area.x + @divTrunc(@max(area.width - w, 0), 2),
+        .y = area.y + @divTrunc(@max(area.height - h, 0), 2),
+        .width = w,
+        .height = h,
+    };
+}
 
 pub const Popup = struct {
     server: *Server,
@@ -291,7 +330,8 @@ fn handleMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     toplevel.has_custom_opacity = false;
 
     const server = toplevel.server;
-    if (!toplevel.mapped_once) {
+    const first_map = !toplevel.mapped_once;
+    if (first_map) {
         toplevel.workspace = server.workspaces.active;
         toplevel.mapped_once = true;
     }
@@ -317,6 +357,12 @@ fn handleMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     server.workspaces.get(toplevel.workspace).addWindow(server.gpa, toplevel.id) catch |err| {
         log(c.WLR_ERROR, "sandwm: failed to add window to workspace: {s}", .{@errorName(err)});
     };
+
+    if (first_map) server.maybeAutoFloat(toplevel);
+    if (toplevel.xdg_toplevel.requested.fullscreen and !toplevel.fullscreen) {
+        // Some clients request fullscreen before their first commit/map.
+        server.setToplevelFullscreen(toplevel, true);
+    }
 
     server.runtime.fireHook(.window_open, toplevel.id);
     server.arrange();
@@ -407,6 +453,11 @@ fn handleRequestFullscreen(listener: ?*c.wl_listener, data: ?*anyopaque) callcon
     _ = data;
     const toplevel: *Toplevel = @fieldParentPtr("request_fullscreen", listener.?);
     if (toplevel.xdg_surface.initialized) {
+        toplevel.server.setToplevelFullscreen(
+            toplevel,
+            toplevel.xdg_toplevel.requested.fullscreen,
+        );
+    } else {
         _ = c.wlr_xdg_surface_schedule_configure(toplevel.xdg_surface);
     }
 }

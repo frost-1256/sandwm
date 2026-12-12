@@ -16,7 +16,9 @@ const luajit_mod = @import("script/luajit.zig");
 const protocols_mod = @import("protocols.zig");
 const runtime_mod = @import("script/runtime.zig");
 const shaders = @import("render/shaders.zig");
+const toplevel_mod = @import("toplevel.zig");
 const workspace_mod = @import("workspace.zig");
+const xwayland_mod = @import("xwayland.zig");
 
 const Color = config_mod.Color;
 const Config = config_mod.Config;
@@ -56,7 +58,20 @@ const MockHost = struct {
     win_title: []const u8 = "sandwm-term",
     win_opacity: f32 = 1.0,
     win_closed: bool = false,
+    win_floating: bool = false,
+    win_fullscreen: bool = false,
+    toggle_fullscreen_calls: u32 = 0,
     runtime: ?*ConfigRuntime = null,
+    spawn_once_calls: u32 = 0,
+    spawn_once_seen: [8][128]u8 = undefined,
+    spawn_once_seen_len: [8]usize = .{0} ** 8,
+    spawn_once_seen_count: usize = 0,
+    setenv_calls: u32 = 0,
+    setenv_has_value: bool = false,
+    last_setenv_key: [64]u8 = undefined,
+    last_setenv_key_len: usize = 0,
+    last_setenv_value: [128]u8 = undefined,
+    last_setenv_value_len: usize = 0,
 
     set_layout_name: [64]u8 = undefined,
     set_layout_name_len: usize = 0,
@@ -83,6 +98,9 @@ const MockHost = struct {
         .reload = onReload,
         .spawnShell = onSpawnShell,
         .spawnArgv = onSpawnArgv,
+        .spawnOnceShell = onSpawnOnceShell,
+        .spawnOnceArgv = onSpawnOnceArgv,
+        .setenv = onSetenv,
         .focusNext = onFocusNext,
         .focusPrev = onFocusPrev,
         .closeFocused = onCloseFocused,
@@ -90,6 +108,9 @@ const MockHost = struct {
         .getWindowTitle = onGetTitle,
         .closeWindow = onCloseWindow,
         .setWindowOpacity = onSetOpacity,
+        .setWindowFloating = onSetWindowFloating,
+        .setWindowFullscreen = onSetWindowFullscreen,
+        .toggleFullscreen = onToggleFullscreen,
         .log = onLog,
         .setLayout = onSetLayout,
         .cycleLayout = onCycleLayout,
@@ -124,6 +145,45 @@ const MockHost = struct {
     fn onSpawnArgv(ctx: *anyopaque, argv: []const []const u8) void {
         _ = ctx;
         _ = argv;
+    }
+
+    fn onSpawnOnceShell(ctx: *anyopaque, cmd: []const u8) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        for (self.spawn_once_seen[0..self.spawn_once_seen_count], 0..) |seen, i| {
+            if (std.mem.eql(u8, seen[0..self.spawn_once_seen_len[i]], cmd)) return;
+        }
+        if (self.spawn_once_seen_count < self.spawn_once_seen.len) {
+            const idx = self.spawn_once_seen_count;
+            const n = @min(self.spawn_once_seen[idx].len, cmd.len);
+            @memcpy(self.spawn_once_seen[idx][0..n], cmd[0..n]);
+            self.spawn_once_seen_len[idx] = n;
+            self.spawn_once_seen_count += 1;
+        }
+        self.spawn_once_calls += 1;
+        const n = @min(self.last_spawn_shell.len, cmd.len);
+        @memcpy(self.last_spawn_shell[0..n], cmd[0..n]);
+        self.last_spawn_shell_len = n;
+    }
+
+    fn onSpawnOnceArgv(ctx: *anyopaque, argv: []const []const u8) void {
+        _ = ctx;
+        _ = argv;
+    }
+
+    fn onSetenv(ctx: *anyopaque, key: []const u8, value: ?[]const u8) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.setenv_calls += 1;
+        const n = @min(self.last_setenv_key.len, key.len);
+        @memcpy(self.last_setenv_key[0..n], key[0..n]);
+        self.last_setenv_key_len = n;
+        self.setenv_has_value = value != null;
+        if (value) |v| {
+            const vn = @min(self.last_setenv_value.len, v.len);
+            @memcpy(self.last_setenv_value[0..vn], v[0..vn]);
+            self.last_setenv_value_len = vn;
+        } else {
+            self.last_setenv_value_len = 0;
+        }
     }
 
     fn onFocusNext(ctx: *anyopaque) void {
@@ -161,6 +221,22 @@ const MockHost = struct {
     fn onSetOpacity(ctx: *anyopaque, window_id: u64, alpha: f32) void {
         const self: *MockHost = @ptrCast(@alignCast(ctx));
         if (window_id == self.win_id) self.win_opacity = alpha;
+    }
+
+    fn onSetWindowFloating(ctx: *anyopaque, window_id: u64, floating: bool) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (window_id == self.win_id) self.win_floating = floating;
+    }
+
+    fn onSetWindowFullscreen(ctx: *anyopaque, window_id: u64, fullscreen: bool) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (window_id == self.win_id) self.win_fullscreen = fullscreen;
+    }
+
+    fn onToggleFullscreen(ctx: *anyopaque) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.win_fullscreen = !self.win_fullscreen;
+        self.toggle_fullscreen_calls += 1;
     }
 
     fn onLog(ctx: *anyopaque, level: LogLevel, msg: []const u8) void {
@@ -1276,6 +1352,11 @@ const MockIpcHost = struct {
     last_eval: [256]u8 = undefined,
     last_eval_len: usize = 0,
     active_workspace: u32 = 2,
+    fullscreen_calls: u32 = 0,
+    xwayland_enabled: bool = true,
+    xwayland_running: bool = false,
+    xwayland_display: ?[]const u8 = null,
+    xwayland_binary: []const u8 = "xwayland-satellite",
 
     fn host(self: *MockIpcHost) ipc_mod.Host {
         return .{ .ctx = self, .vtable = &vtable };
@@ -1290,6 +1371,8 @@ const MockIpcHost = struct {
         .evalLua = onEval,
         .collectWorkspaces = onCollectWorkspaces,
         .collectWindows = onCollectWindows,
+        .collectXwayland = onCollectXwayland,
+        .toggleFullscreen = onToggleFullscreen,
         .quit = onQuit,
     };
 
@@ -1397,6 +1480,21 @@ const MockIpcHost = struct {
     fn onQuit(ctx: *anyopaque) void {
         const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
         self.quit_calls += 1;
+    }
+
+    fn onCollectXwayland(ctx: *anyopaque) ipc_mod.XwaylandInfo {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        return .{
+            .enabled = self.xwayland_enabled,
+            .running = self.xwayland_running,
+            .display = self.xwayland_display,
+            .binary = self.xwayland_binary,
+        };
+    }
+
+    fn onToggleFullscreen(ctx: *anyopaque) void {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        self.fullscreen_calls += 1;
     }
 };
 
@@ -1763,4 +1861,199 @@ test "16b. Phase 6 Wayland protocol globals bind cleanly to wl_display" {
     try std.testing.expect(c.wlr_pointer_constraints_v1_create(display) != null);
     try std.testing.expect(c.wlr_pointer_gestures_v1_create(display) != null);
     try std.testing.expect(c.wlr_keyboard_shortcuts_inhibit_v1_create(display) != null);
+}
+
+// ============================================================================
+// Phase 7: Xwayland integration, auto floating, fullscreen, spawn_once/setenv
+// ============================================================================
+
+test "17a. sand.xwayland boolean shorthand and table form" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString("sand.xwayland = true", "xwayland_bool");
+    try std.testing.expect(rt.config.xwayland.enabled);
+    try std.testing.expectEqualStrings(
+        config_mod.DEFAULT_XWAYLAND_BINARY,
+        rt.config.xwayland.binary,
+    );
+    try std.testing.expect(rt.config.xwayland.display == null);
+
+    try rt.loadString(
+        \\sand.xwayland = {
+        \\  enabled = true,
+        \\  binary = "/usr/local/bin/xwayland-satellite",
+        \\  display = ":7",
+        \\}
+    , "xwayland_table");
+    try std.testing.expect(rt.config.xwayland.enabled);
+    try std.testing.expectEqualStrings(
+        "/usr/local/bin/xwayland-satellite",
+        rt.config.xwayland.binary,
+    );
+    try std.testing.expectEqualStrings(":7", rt.config.xwayland.display.?);
+
+    // Invalid displays are rejected and the previous configuration is kept.
+    try std.testing.expectError(
+        error.ConfigLoadFailed,
+        rt.loadString("sand.xwayland = { display = 'nope' }", "xwayland_bad"),
+    );
+    try std.testing.expect(rt.config.xwayland.enabled);
+    try std.testing.expectEqualStrings(":7", rt.config.xwayland.display.?);
+
+    try rt.loadString("sand.xwayland = false", "xwayland_off");
+    try std.testing.expect(!rt.config.xwayland.enabled);
+}
+
+test "17b. X11 display parsing, free display selection and missing binary fallback" {
+    try std.testing.expectEqual(@as(?u8, 0), xwayland_mod.parseDisplayNumber(":0"));
+    try std.testing.expectEqual(@as(?u8, 12), xwayland_mod.parseDisplayNumber(" :12 "));
+    try std.testing.expectEqual(@as(?u8, null), xwayland_mod.parseDisplayNumber("0"));
+    try std.testing.expectEqual(@as(?u8, null), xwayland_mod.parseDisplayNumber(":"));
+    try std.testing.expectEqual(@as(?u8, null), xwayland_mod.parseDisplayNumber(":abc"));
+    try std.testing.expectEqual(@as(?u8, null), xwayland_mod.parseDisplayNumber(":64"));
+
+    try std.testing.expectEqual(@as(?u8, 2), xwayland_mod.selectFreeDisplay(&.{ 0, 1, 3 }, 0));
+    try std.testing.expectEqual(@as(?u8, 5), xwayland_mod.selectFreeDisplay(&.{ 0, 1, 2 }, 5));
+
+    var all_in_use: [xwayland_mod.MAX_DISPLAYS]u8 = undefined;
+    for (&all_in_use, 0..) |*item, i| item.* = @intCast(i);
+    try std.testing.expectEqual(
+        @as(?u8, null),
+        xwayland_mod.selectFreeDisplay(&all_in_use, 0),
+    );
+
+    // Missing binaries must degrade to `running = false`, never crash.
+    var manager = xwayland_mod.XwaylandManager.init(std.testing.allocator);
+    defer manager.deinit();
+    try std.testing.expect(!manager.start(null, "/nonexistent/sandwm-xwayland-test-binary"));
+    try std.testing.expect(!manager.isRunning());
+    try std.testing.expect(manager.display() == null);
+}
+
+test "17c. Modal/fixed-size auto floating predicate and centered placement" {
+    try std.testing.expect(toplevel_mod.shouldAutoFloat(true, 0, 0, 0, 0));
+    try std.testing.expect(toplevel_mod.shouldAutoFloat(false, 320, 320, 200, 200));
+    try std.testing.expect(!toplevel_mod.shouldAutoFloat(false, 0, 0, 0, 0));
+    try std.testing.expect(!toplevel_mod.shouldAutoFloat(false, 320, 0, 200, 200));
+    try std.testing.expect(!toplevel_mod.shouldAutoFloat(false, 320, 320, 200, 0));
+    try std.testing.expect(!toplevel_mod.shouldAutoFloat(false, 0, 320, 0, 200));
+
+    const area = Rect{ .x = 0, .y = 0, .width = 1000, .height = 800 };
+    try expectRect(toplevel_mod.centeredRect(area, 300, 200), .{
+        .x = 350,
+        .y = 300,
+        .width = 300,
+        .height = 200,
+    });
+    try expectRect(toplevel_mod.centeredRect(area, 1200, 900), .{
+        .x = 0,
+        .y = 0,
+        .width = 1000,
+        .height = 800,
+    });
+}
+
+test "17d. sand.spawn_once only launches once across hot reloads" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString("sand.spawn_once('waybar')", "spawn_once_first");
+    try std.testing.expectEqual(@as(u32, 1), host.spawn_once_calls);
+
+    // A hot reload creates a fresh Lua state and re-runs init.lua; the
+    // command registry lives on the compositor and suppresses duplicates.
+    try rt.loadString("sand.spawn_once('waybar')", "spawn_once_second");
+    try std.testing.expectEqual(@as(u32, 1), host.spawn_once_calls);
+
+    try rt.loadString("sand.spawn_once('swaybg')", "spawn_once_third");
+    try std.testing.expectEqual(@as(u32, 2), host.spawn_once_calls);
+}
+
+test "17e. sand.setenv sets and unsets environment variables" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString("sand.setenv('SANDWM_TEST_ENV', 'hello')", "setenv_set");
+    try std.testing.expectEqual(@as(u32, 1), host.setenv_calls);
+    try std.testing.expectEqualStrings("SANDWM_TEST_ENV", host.last_setenv_key[0..host.last_setenv_key_len]);
+    try std.testing.expect(host.setenv_has_value);
+    try std.testing.expectEqualStrings("hello", host.last_setenv_value[0..host.last_setenv_value_len]);
+
+    try rt.loadString("sand.setenv('SANDWM_TEST_ENV', nil)", "setenv_unset");
+    try std.testing.expectEqual(@as(u32, 2), host.setenv_calls);
+    try std.testing.expect(!host.setenv_has_value);
+}
+
+test "17f. IPC xwayland/fullscreen parse and dispatch" {
+    try std.testing.expectEqual(ipc_mod.Command.xwayland, try ipc_mod.parseLine("xwayland"));
+    try std.testing.expectEqual(ipc_mod.Command.fullscreen, try ipc_mod.parseLine(" fullscreen \n"));
+
+    var host = MockIpcHost{};
+
+    {
+        const result = try dispatchJson(&host, "xwayland");
+        defer result.out.deinit();
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            result.out.items,
+            .{},
+        );
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expect(parsed.value.object.get("enabled").?.bool);
+        try std.testing.expect(!parsed.value.object.get("running").?.bool);
+        try std.testing.expectEqual(std.json.Value.null, parsed.value.object.get("display").?);
+        try std.testing.expectEqualStrings(
+            "xwayland-satellite",
+            parsed.value.object.get("binary").?.string,
+        );
+    }
+
+    host.xwayland_running = true;
+    host.xwayland_display = ":3";
+    {
+        const result = try dispatchJson(&host, "xwayland");
+        defer result.out.deinit();
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            result.out.items,
+            .{},
+        );
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("running").?.bool);
+        try std.testing.expectEqualStrings(":3", parsed.value.object.get("display").?.string);
+    }
+
+    {
+        const result = try dispatchJson(&host, "fullscreen");
+        defer result.out.deinit();
+        try std.testing.expectEqual(@as(u32, 1), host.fullscreen_calls);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"command\":\"fullscreen\"") != null);
+    }
+}
+
+test "17g. Lua toggle_fullscreen and window floating/fullscreen helpers" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString("sand.toggle_fullscreen()", "toggle_fs");
+    try std.testing.expectEqual(@as(u32, 1), host.toggle_fullscreen_calls);
+
+    try rt.loadString(
+        \\sand.on("window_open", function(win)
+        \\  win:set_floating(true)
+        \\  win:set_fullscreen(true)
+        \\end)
+    , "window_helpers");
+    rt.fireHook(.window_open, host.win_id);
+    try std.testing.expect(host.win_floating);
+    try std.testing.expect(host.win_fullscreen);
 }

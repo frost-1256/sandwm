@@ -6,7 +6,7 @@ be pleasant for daily use: tiling layouts, a Lua configuration language with
 safe hot reload, a custom GLES2 renderer, wlr-layer-shell support for bars and
 launchers, and a small IPC interface for scripting.
 
-Phases 1–6 are implemented:
+Phases 1–7 are implemented:
 
 - **Phase 1** — Nix dev shell, build system, minimal compositor with
   xdg-shell windows, keyboard/pointer input and a wlroots scene graph.
@@ -23,6 +23,11 @@ Phases 1–6 are implemented:
 - **Phase 6** — Comprehensive Wayland protocol suite for QuickShell, Noctalia,
   bars/docks, screen lockers, clipboard managers, screenshots, browsers, Qt6
   and GTK4 applications.
+- **Phase 7** — Seamless `xwayland-satellite` integration (`sand.xwayland`,
+  automatic `DISPLAY`, safe hot-reload restarts), automatic floating for
+  modal/fixed-size windows, output-covering fullscreen with TOP-layer
+  compositing, `sand.setenv` / `sand.spawn_once`, and `sandctl xwayland` /
+  `fullscreen`.
 
 ## Features
 
@@ -54,7 +59,16 @@ Phases 1–6 are implemented:
   - `KEYBOARD_INTERACTIVITY_EXCLUSIVE` / `ON_DEMAND` focus handling, with focus
     restored to the previous window when a launcher closes.
 - IPC over a Unix socket with JSON responses and the `sandctl` CLI.
-- No X11 dependency.
+- Optional Xwayland integration through `xwayland-satellite`:
+  - `DISPLAY` is exported to `sand.spawn` / `spawn_once` / `-s` children,
+  - the first free X11 display is selected automatically,
+  - hot reloads restart the satellite only when its settings changed,
+  - missing binaries are logged and ignored instead of crashing.
+- Automatic floating for modal dialogs and fixed-size windows (X11 utility
+  windows, Steam dialogs, settings popups), centered over their parent.
+- Fullscreen support covers the complete output (not the `usable_area`) and
+  composites above TOP layer surfaces in the GLES2 renderer.
+- No X11 dependency (Xwayland is optional and external).
 
 ## Toolchain
 
@@ -156,6 +170,7 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman \
 | `Alt+Comma` / `Alt+Period` | adjust master count ∓1 |
 | `Alt+Shift+J` / `Alt+Shift+K` | swap with next / previous tiled window |
 | `Alt+Shift+H` | swap focused window with the master slot |
+| `Alt+F` | toggle fullscreen for the focused window |
 | `Alt+Shift+R` | reload configuration |
 | Drag / `xdg_toplevel` move | move a floating window |
 | `xdg_toplevel` resize | resize a floating window |
@@ -286,6 +301,56 @@ sand.animations = {
 Animations apply to tile geometry and focus opacity. When animations are
 disabled, windows snap immediately.
 
+### `sand.xwayland`
+
+sandwm is a Wayland-only compositor, but it can manage an
+[`xwayland-satellite`](https://github.com/Supreeeme/xwayland-satellite) child
+so X11 applications run seamlessly:
+
+```lua
+-- shorthand: default binary, automatic free display
+sand.xwayland = true
+
+-- full form
+sand.xwayland = {
+    enabled = true,
+    binary = "xwayland-satellite",
+    display = ":0",  -- optional; ":0", ":1", ... picked automatically when nil
+}
+```
+
+- On startup (and on hot reload when the settings change) sandwm starts
+  `xwayland-satellite :<n>` and exports `DISPLAY` so every process launched by
+  `sand.spawn`, `sand.spawn_once`, `sandctl eval "sand.spawn(...)"`, or `-s`
+  inherits it.
+- When `display` is omitted the first unused number is chosen by checking
+  `/tmp/.X11-unix/X<n>` and `/tmp/.X<n>-lock`.
+- A missing binary or a failed spawn only logs a warning; sandwm keeps running
+  as a pure Wayland compositor and the previous `DISPLAY` value is restored.
+- Disabling Xwayland or changing `binary`/`display` during a reload stops the
+  old process (`SIGTERM`, then `SIGKILL` if needed, followed by `wait`) and
+  starts the new one, without leaving zombies.
+- sandwm itself does not link against libX11 and never requires an X server;
+  Xwayland support is entirely optional and external.
+
+### `sand.setenv` and `sand.spawn_once`
+
+```lua
+sand.setenv("MOZ_ENABLE_WAYLAND", "0")
+sand.setenv("GDK_SCALE", "1")
+sand.setenv("SOMETHING", nil)          -- unset
+
+sand.spawn_once("waybar")              -- starts once per compositor session
+sand.spawn_once("swaybg -i ~/wall.png")
+sand.spawn_once({ "quickshell", "-p", "noctalia" })
+```
+
+`setenv` affects processes spawned after the call. `spawn_once` remembers the
+command on the compositor side, so re-running `init.lua` during a hot reload
+does not restart bars, notification daemons or wallpapers; use `sand.spawn` for
+normal launch actions. Invalid variable names (empty or containing `=`) and NUL
+values are rejected with a log message.
+
 ### `sand.register_layout`
 
 ```lua
@@ -339,6 +404,8 @@ Available actions inside `sand`:
 | `sand.reload()` | reload `init.lua` (safe from inside callbacks) |
 | `sand.spawn(cmd)` | spawn a shell command detached |
 | `sand.spawn({ "foot", "-a", "sand" })` | spawn an argv vector |
+| `sand.spawn_once(cmd)` | spawn only on the first load (not on hot reload) |
+| `sand.setenv(key, value)` | set (`nil` clears) an inherited environment variable |
 | `sand.focus_next()` / `sand.focus_prev()` | cycle focus |
 | `sand.close_focused()` | ask the focused client to close |
 | `sand.set_layout(name)` | set the active workspace layout |
@@ -350,6 +417,7 @@ Available actions inside `sand`:
 | `sand.swap_next()` / `sand.swap_prev()` | reorder tiling sequence |
 | `sand.swap_master()` | move focused window to the master slot |
 | `sand.toggle_floating()` | toggle floating for the focused window |
+| `sand.toggle_fullscreen()` | toggle fullscreen for the focused window |
 
 ### `sand.on`
 
@@ -366,8 +434,14 @@ end)
 ```
 
 Events: `window_open`, `window_close`, `window_focus`, `config_reload`.
-Window objects expose `app_id`, `title`, `id`, `win:close()` and
-`win:set_opacity(alpha)`.
+Window objects expose `app_id`, `title`, `id`, `win:close()`,
+`win:set_opacity(alpha)`, `win:set_floating(bool)` and
+`win:set_fullscreen(bool)`.
+
+Windows are automatically floated on their first map when they have a
+transient parent (X11 dialogs) or advertise identical non-zero min/max sizes
+(Steam utilities, settings dialogs); they are centered over the parent window
+or the active output. `win:set_floating` can override this per window.
 
 Actions such as `sand.spawn` and `sand.workspace` are also available at the
 top level of `init.lua`; configuration globals (`sand.style`,
@@ -444,6 +518,8 @@ Commands:
 | `workspace <1-9>` | switch the active workspace |
 | `workspaces` | JSON state of all nine workspaces |
 | `windows` | JSON list of managed windows |
+| `xwayland` | JSON Xwayland state (`enabled`, `running`, `display`, `binary`) |
+| `fullscreen` | toggle fullscreen for the focused window |
 | `eval <lua_code>` | evaluate Lua in the live VM and return the first result |
 | `quit` | answer, then cleanly terminate the compositor |
 
@@ -464,6 +540,12 @@ $ sandctl eval "sand.workspace(3)"
 
 $ sandctl layout master
 {"ok":true,"command":"layout","layout":"master"}
+
+$ sandctl xwayland
+{"ok":true,"enabled":true,"running":true,"display":":0","binary":"xwayland-satellite"}
+
+$ sandctl fullscreen
+{"ok":true,"command":"fullscreen"}
 
 $ sandctl quit
 {"ok":true,"command":"quit"}
@@ -569,6 +651,7 @@ src/toplevel.zig       xdg-shell toplevels/popups, hit testing, focus, move/resi
 src/layer.zig          wlr-layer-shell surfaces, layers, exclusive zones, focus
 src/input.zig          keyboards, pointer cursor, keybindings
 src/workspace.zig      nine workspaces: layout state, tiling order, focus restore
+src/xwayland.zig       xwayland-satellite lifecycle, display selection, DISPLAY export
 src/ipc.zig            Unix socket server, command parsing, JSON dispatch
 src/sandctl.zig        sandctl CLI
 src/layout/            Rect/WindowInfo types, master/dwindle, Lua layout dispatch

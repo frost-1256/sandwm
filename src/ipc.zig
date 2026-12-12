@@ -30,6 +30,13 @@ pub const WindowInfo = struct {
     focused: bool,
 };
 
+pub const XwaylandInfo = struct {
+    enabled: bool,
+    running: bool,
+    display: ?[]const u8,
+    binary: []const u8,
+};
+
 /// Compositor operations exposed to IPC. All slices returned by `workspaces`
 /// and `windows` are borrowed and only valid until the next dispatcher call.
 pub const Host = struct {
@@ -57,6 +64,8 @@ pub const Host = struct {
             gpa: std.mem.Allocator,
             out: *std.ArrayListUnmanaged(WindowInfo),
         ) anyerror!void,
+        collectXwayland: *const fn (ctx: *anyopaque) XwaylandInfo,
+        toggleFullscreen: *const fn (ctx: *anyopaque) void,
         quit: *const fn (ctx: *anyopaque) void,
     };
 };
@@ -74,6 +83,8 @@ pub const Command = union(enum) {
     workspace: u32,
     workspaces,
     windows,
+    xwayland,
+    fullscreen,
     eval: []const u8,
     quit,
 };
@@ -98,6 +109,8 @@ pub fn parseLine(line: []const u8) ParseError!Command {
     if (std.mem.eql(u8, name, "reload")) return .reload;
     if (std.mem.eql(u8, name, "workspaces")) return .workspaces;
     if (std.mem.eql(u8, name, "windows")) return .windows;
+    if (std.mem.eql(u8, name, "xwayland")) return .xwayland;
+    if (std.mem.eql(u8, name, "fullscreen")) return .fullscreen;
     if (std.mem.eql(u8, name, "quit")) return .quit;
 
     if (std.mem.eql(u8, name, "layout")) {
@@ -171,6 +184,11 @@ fn dispatchFallible(
         },
         .workspaces => try writeWorkspaces(host, gpa, writer),
         .windows => try writeWindows(host, gpa, writer),
+        .xwayland => try writeXwayland(host, writer),
+        .fullscreen => {
+            host.vtable.toggleFullscreen(host.ctx);
+            try writer.writeAll("{\"ok\":true,\"command\":\"fullscreen\"}");
+        },
         .eval => |source| try writeEval(host, gpa, source, writer),
         .quit => {
             try writer.writeAll("{\"ok\":true,\"command\":\"quit\"}");
@@ -187,7 +205,7 @@ fn writeOk(writer: anytype, json: []const u8) !void {
 fn writeParseError(writer: anytype, err: ParseError) !void {
     const message: []const u8 = switch (err) {
         error.EmptyCommand => "empty command",
-        error.UnknownCommand => "unknown command (try: reload, layout, workspace, workspaces, windows, eval, quit)",
+        error.UnknownCommand => "unknown command (try: reload, layout, workspace, workspaces, windows, xwayland, fullscreen, eval, quit)",
         error.MissingArgument => "missing argument",
         error.InvalidWorkspace => "workspace must be an integer between 1 and 9",
     };
@@ -257,6 +275,22 @@ fn writeWindows(host: Host, gpa: std.mem.Allocator, writer: anytype) !void {
         );
     }
     try writer.writeAll("]}");
+}
+
+fn writeXwayland(host: Host, writer: anytype) !void {
+    const info = host.vtable.collectXwayland(host.ctx);
+    try writer.print("{{\"ok\":true,\"enabled\":{s},\"running\":{s},\"display\":", .{
+        if (info.enabled) "true" else "false",
+        if (info.running) "true" else "false",
+    });
+    if (info.display) |display| {
+        try writeJsonString(writer, display);
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeAll(",\"binary\":");
+    try writeJsonString(writer, info.binary);
+    try writer.writeByte('}');
 }
 
 fn writeEval(host: Host, gpa: std.mem.Allocator, source: []const u8, writer: anytype) !void {

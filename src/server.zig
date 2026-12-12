@@ -14,11 +14,13 @@ const gles2_mod = @import("render/gles2.zig");
 const ipc_mod = @import("ipc.zig");
 const layer_mod = @import("layer.zig");
 const layout_mod = @import("layout/engine.zig");
+const layout_types = @import("layout/types.zig");
 const luajit_mod = @import("script/luajit.zig");
 const protocols_mod = @import("protocols.zig");
 const runtime_mod = @import("script/runtime.zig");
 const watcher_mod = @import("watcher.zig");
 const workspace_mod = @import("workspace.zig");
+const xwayland_mod = @import("xwayland.zig");
 const input = @import("input.zig");
 const output = @import("output.zig");
 const toplevel = @import("toplevel.zig");
@@ -103,6 +105,11 @@ pub const Server = struct {
     socket_name: ?[*:0]const u8 = null,
     shutting_down: bool = false,
 
+    xwayland: xwayland_mod.XwaylandManager = undefined,
+    /// Commands already launched by `sand.spawn_once`; shared across hot
+    /// reloads so a new Lua state does not restart autostart programs.
+    spawn_once_seen: std.StringHashMapUnmanaged(void) = .{},
+
     runtime: ConfigRuntime = undefined,
     watcher: ?*Watcher = null,
     ipc: ?*ipc_mod.IpcServer = null,
@@ -122,6 +129,8 @@ pub const Server = struct {
         const self = try gpa.create(Server);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa };
+        self.xwayland = xwayland_mod.XwaylandManager.init(gpa);
+        errdefer self.xwayland.deinit();
 
         self.runtime = try ConfigRuntime.init(gpa, self.hostApi(), LuaJitEngine.create);
         errdefer self.runtime.deinit();
@@ -314,6 +323,10 @@ pub const Server = struct {
             log(c.WLR_INFO, "sandwm: IPC listening on {s}", .{ipc.path});
         }
 
+        // Start Xwayland before the optional startup command so `-s` children
+        // inherit a usable DISPLAY on their very first launch.
+        self.syncXwayland();
+
         if (self.startup_cmd) |cmd| {
             var child = std.process.Child.init(&.{ "/bin/sh", "-c", cmd }, self.gpa);
             child.stdin_behavior = .Inherit;
@@ -411,6 +424,10 @@ pub const Server = struct {
     pub fn deinit(self: *Server) void {
         self.shutting_down = true;
 
+        // Reap xwayland-satellite (and restore DISPLAY) before clients are
+        // disconnected so no Xwayland child or zombie outlives the compositor.
+        self.xwayland.deinit();
+
         // Tear down clients first: this drops every xdg_toplevel and lets the
         // toplevel destroy handlers unlink themselves while the seat is alive.
         c.wl_display_destroy_clients(self.display);
@@ -472,6 +489,10 @@ pub const Server = struct {
         self.layer_surfaces.deinit(self.gpa);
         self.outputs.deinit(self.gpa);
         self.keyboards.deinit(self.gpa);
+
+        var spawn_it = self.spawn_once_seen.keyIterator();
+        while (spawn_it.next()) |key| self.gpa.free(key.*);
+        self.spawn_once_seen.deinit(self.gpa);
 
         if (self.startup_cmd) |cmd| self.gpa.free(cmd);
 
@@ -773,61 +794,296 @@ pub const Server = struct {
 
         for (ws.order.items) |window_id| {
             const t = self.findToplevelById(window_id) orelse continue;
-            if (!t.mapped or t.floating) continue;
+            if (!t.mapped or t.floating or t.fullscreen) continue;
             order.append(self.gpa, t) catch break;
         }
-        if (order.items.len == 0) return;
 
-        const infos = self.gpa.alloc(layout_mod.WindowInfo, order.items.len) catch return;
-        defer self.gpa.free(infos);
-        for (order.items, 0..) |t, i| {
-            infos[i] = .{
-                .app_id = toplevelAppId(t),
-                .title = toplevelTitle(t),
-                .floating = false,
+        if (order.items.len > 0) {
+            const infos = self.gpa.alloc(layout_mod.WindowInfo, order.items.len) catch return;
+            defer self.gpa.free(infos);
+            for (order.items, 0..) |t, i| {
+                infos[i] = .{
+                    .app_id = toplevelAppId(t),
+                    .title = toplevelTitle(t),
+                    .floating = false,
+                };
+            }
+
+            const rects = self.gpa.alloc(layout_mod.Rect, order.items.len) catch return;
+            defer self.gpa.free(rects);
+
+            const opts = layout_mod.Options{
+                .gaps_in = self.runtime.config.style.gaps_in,
+                .gaps_out = self.runtime.config.style.gaps_out,
+                .master_ratio = ws.master_ratio,
+                .master_count = ws.master_count,
             };
+            const written = blk: {
+                // Custom layouts execute arbitrary Lua. Defer reloads requested
+                // from inside them until the layout call has returned, so the
+                // active Lua state/config cannot be freed underneath us.
+                self.runtime.beginScriptCall();
+                const result = layout_mod.compute(
+                    &self.runtime.config,
+                    layout_name,
+                    area,
+                    infos,
+                    opts,
+                    rects,
+                );
+                self.runtime.endScriptCall();
+                break :blk result;
+            };
+
+            log(c.WLR_INFO, "sandwm: arrange workspace={d} layout={s} windows={d} area={d}x{d}", .{
+                ws.id,
+                layout_name,
+                order.items.len,
+                area.width,
+                area.height,
+            });
+
+            const now_ns = animation.monotonicNowNs();
+            const anim_cfg = self.runtime.config.animations;
+            for (order.items, 0..) |t, i| {
+                if (i >= written) break;
+                const rect = rects[i];
+                t.target_geo = rect;
+                if (t.anim.animateTo(
+                    animation.RectF.fromRect(rect),
+                    t.desiredOpacity(),
+                    anim_cfg,
+                    now_ns,
+                )) {
+                    self.animator.markActive();
+                }
+                const cur = t.anim.current_geo.toRect();
+                log(c.WLR_DEBUG, "sandwm: tile window={d} -> {d},{d} {d}x{d}", .{
+                    t.id,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                });
+                c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
+                _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, rect.width, rect.height);
+                self.protocols.syncToplevelOutput(t);
+            }
         }
 
-        const rects = self.gpa.alloc(layout_mod.Rect, order.items.len) catch return;
-        defer self.gpa.free(rects);
+        // Fullscreen windows cover the complete output (not the usable area)
+        // and stay above TOP layer surfaces in the GLES2 renderer.
+        for (ws.order.items) |window_id| {
+            const t = self.findToplevelById(window_id) orelse continue;
+            if (!t.mapped or !t.fullscreen) continue;
+            if (self.fullscreenRect(t)) |rect| {
+                self.applyWindowRect(t, rect, true);
+            }
+        }
 
-        const opts = layout_mod.Options{
-            .gaps_in = self.runtime.config.style.gaps_in,
-            .gaps_out = self.runtime.config.style.gaps_out,
-            .master_ratio = ws.master_ratio,
-            .master_count = ws.master_count,
-        };
-        const written = blk: {
-            // Custom layouts execute arbitrary Lua. Defer reloads requested
-            // from inside them until the layout call has returned, so the
-            // active Lua state/config cannot be freed underneath us.
-            self.runtime.beginScriptCall();
-            const result = layout_mod.compute(
-                &self.runtime.config,
-                layout_name,
-                area,
-                infos,
-                opts,
-                rects,
-            );
-            self.runtime.endScriptCall();
-            break :blk result;
-        };
+        self.scheduleAllOutputFrames();
+    }
 
-        log(c.WLR_INFO, "sandwm: arrange workspace={d} layout={s} windows={d} area={d}x{d}", .{
-            ws.id,
-            layout_name,
-            order.items.len,
-            area.width,
-            area.height,
-        });
+    /// Starts/stops/restarts xwayland-satellite after the initial load and
+    /// after every hot reload.
+    pub fn syncXwayland(self: *Server) void {
+        const cfg = &self.runtime.config.xwayland;
+        self.xwayland.sync(cfg.enabled, cfg.binary, cfg.display);
+    }
 
+    /// Marks a newly mapped modal/fixed-size window as floating and centers it
+    /// over its parent (or the active output).
+    pub fn maybeAutoFloat(self: *Server, t: *toplevel.Toplevel) void {
+        if (t.floating or t.fullscreen) return;
+        const cur = t.xdg_toplevel.current;
+        if (!toplevel.shouldAutoFloat(
+            t.xdg_toplevel.parent != null,
+            cur.min_width,
+            cur.max_width,
+            cur.min_height,
+            cur.max_height,
+        )) return;
+
+        t.floating = true;
+        const rect = self.floatingPlacement(t);
+        self.applyWindowRect(t, rect, true);
+    }
+
+    pub fn setToplevelFloating(self: *Server, t: *toplevel.Toplevel, floating: bool) void {
+        if (t.fullscreen) return;
+        if (t.floating == floating) return;
+        t.floating = floating;
+        if (floating) {
+            const rect = if (t.target_geo.width > 0 and t.target_geo.height > 0)
+                t.target_geo
+            else
+                self.floatingPlacement(t);
+            self.applyWindowRect(t, rect, true);
+        }
+        self.arrange();
+    }
+
+    pub fn setToplevelFloatingById(self: *Server, id: u64, floating: bool) void {
+        if (self.findToplevelById(id)) |t| self.setToplevelFloating(t, floating);
+    }
+
+    pub fn toggleFocusedFullscreen(self: *Server) void {
+        const t = self.focused orelse return;
+        self.setToplevelFullscreen(t, !t.fullscreen);
+    }
+
+    /// Enters or leaves fullscreen, saving/restoring the original floating
+    /// state and geometry.
+    pub fn setToplevelFullscreen(self: *Server, t: *toplevel.Toplevel, fullscreen: bool) void {
+        if (t.fullscreen == fullscreen) {
+            // Acknowledge repeated client requests even when the state did not
+            // change; xdg-shell requires a configure after every request.
+            _ = c.wlr_xdg_toplevel_set_fullscreen(t.xdg_toplevel, fullscreen);
+            if (t.xdg_surface.initialized) _ = c.wlr_xdg_surface_schedule_configure(t.xdg_surface);
+            return;
+        }
+
+        if (fullscreen) {
+            t.fullscreen_restore = .{
+                .floating = t.floating,
+                .target_geo = t.target_geo,
+                .scene_x = t.scene_tree.node.x,
+                .scene_y = t.scene_tree.node.y,
+            };
+            t.fullscreen = true;
+        } else {
+            t.fullscreen = false;
+            if (t.fullscreen_restore) |restore| {
+                t.floating = restore.floating;
+                t.target_geo = restore.target_geo;
+                if (restore.floating and restore.target_geo.width > 0 and restore.target_geo.height > 0) {
+                    self.applyWindowRect(t, restore.target_geo, true);
+                } else if (!restore.floating) {
+                    c.wlr_scene_node_set_position(&t.scene_tree.node, restore.scene_x, restore.scene_y);
+                }
+            }
+            t.fullscreen_restore = null;
+        }
+
+        _ = c.wlr_xdg_toplevel_set_fullscreen(t.xdg_toplevel, fullscreen);
+        self.arrange();
+        if (t.xdg_surface.initialized) _ = c.wlr_xdg_surface_schedule_configure(t.xdg_surface);
+        self.scheduleAllOutputFrames();
+    }
+
+    pub fn setToplevelFullscreenById(self: *Server, id: u64, fullscreen: bool) void {
+        if (self.findToplevelById(id)) |t| self.setToplevelFullscreen(t, fullscreen);
+    }
+
+    /// Placement for a floating window: centered over its transient parent,
+    /// otherwise centered on the output's usable area.
+    fn floatingPlacement(self: *Server, t: *toplevel.Toplevel) layout_types.Rect {
+        const geo = t.xdg_surface.geometry;
+        const cur = t.xdg_toplevel.current;
+        var width = if (geo.width > 0) geo.width else if (cur.min_width > 0) cur.min_width else 640;
+        var height = if (geo.height > 0) geo.height else if (cur.min_height > 0) cur.min_height else 480;
+
+        const area = self.usableAreaForToplevel(t);
+        if (area) |a| {
+            width = @min(width, @max(a.width, 1));
+            height = @min(height, @max(a.height, 1));
+        }
+
+        var rect = if (area) |a|
+            toplevel.centeredRect(a, width, height)
+        else
+            layout_types.Rect{ .x = 0, .y = 0, .width = width, .height = height };
+
+        if (t.xdg_toplevel.parent) |parent_xdg| {
+            for (self.toplevels.items) |parent| {
+                if (parent.xdg_toplevel != parent_xdg) continue;
+                const parent_rect = self.toplevelBounds(parent);
+                rect = toplevel.centeredRect(parent_rect, width, height);
+                break;
+            }
+        }
+        return rect;
+    }
+
+    fn toplevelBounds(self: *const Server, t: *toplevel.Toplevel) layout_types.Rect {
+        _ = self;
+        const x = t.scene_tree.node.x;
+        const y = t.scene_tree.node.y;
+        const geo = t.xdg_surface.geometry;
+        const width = if (t.target_geo.width > 0)
+            t.target_geo.width
+        else if (geo.width > 0)
+            geo.width
+        else if (t.anim.initialized)
+            t.anim.current_geo.toRect().width
+        else
+            640;
+        const height = if (t.target_geo.height > 0)
+            t.target_geo.height
+        else if (geo.height > 0)
+            geo.height
+        else if (t.anim.initialized)
+            t.anim.current_geo.toRect().height
+        else
+            480;
+        return .{ .x = x, .y = y, .width = width, .height = height };
+    }
+
+    fn usableAreaForToplevel(self: *Server, t: *toplevel.Toplevel) ?layout_types.Rect {
+        const cx: f64 = @floatFromInt(t.scene_tree.node.x + @divTrunc(@max(t.target_geo.width, 1), 2));
+        const cy: f64 = @floatFromInt(t.scene_tree.node.y + @divTrunc(@max(t.target_geo.height, 1), 2));
+
+        var wlr_out = c.wlr_output_layout_output_at(self.output_layout, cx, cy);
+        if (wlr_out == null) {
+            if (self.focused) |focused| {
+                const fx: f64 = @floatFromInt(focused.scene_tree.node.x + @divTrunc(@max(focused.target_geo.width, 1), 2));
+                const fy: f64 = @floatFromInt(focused.scene_tree.node.y + @divTrunc(@max(focused.target_geo.height, 1), 2));
+                wlr_out = c.wlr_output_layout_output_at(self.output_layout, fx, fy);
+            }
+        }
+        if (wlr_out == null and self.outputs.items.len > 0) {
+            wlr_out = self.outputs.items[0].wlr_output;
+        }
+        const out = wlr_out orelse return null;
+        for (self.outputs.items) |candidate| {
+            if (candidate.wlr_output != out) continue;
+            if (candidate.usable_area.width > 0 and candidate.usable_area.height > 0) {
+                return candidate.usable_area;
+            }
+            break;
+        }
+
+        var box: c.wlr_box = undefined;
+        c.wlr_output_layout_get_box(self.output_layout, out, &box);
+        if (c.wlr_box_empty(&box)) return null;
+        return .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height };
+    }
+
+    fn fullscreenRect(self: *Server, t: *toplevel.Toplevel) ?layout_types.Rect {
+        const cx: f64 = @floatFromInt(t.scene_tree.node.x + @divTrunc(@max(t.target_geo.width, 1), 2));
+        const cy: f64 = @floatFromInt(t.scene_tree.node.y + @divTrunc(@max(t.target_geo.height, 1), 2));
+        var wlr_out = c.wlr_output_layout_output_at(self.output_layout, cx, cy);
+        if (wlr_out == null and self.outputs.items.len > 0) {
+            wlr_out = self.outputs.items[0].wlr_output;
+        }
+        const out = wlr_out orelse return null;
+
+        var box: c.wlr_box = undefined;
+        c.wlr_output_layout_get_box(self.output_layout, out, &box);
+        if (c.wlr_box_empty(&box)) return null;
+        return .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height };
+    }
+
+    fn applyWindowRect(
+        self: *Server,
+        t: *toplevel.Toplevel,
+        rect: layout_types.Rect,
+        animate: bool,
+    ) void {
+        t.target_geo = rect;
         const now_ns = animation.monotonicNowNs();
         const anim_cfg = self.runtime.config.animations;
-        for (order.items, 0..) |t, i| {
-            if (i >= written) break;
-            const rect = rects[i];
-            t.target_geo = rect;
+        if (animate) {
             if (t.anim.animateTo(
                 animation.RectF.fromRect(rect),
                 t.desiredOpacity(),
@@ -836,19 +1092,13 @@ pub const Server = struct {
             )) {
                 self.animator.markActive();
             }
-            const cur = t.anim.current_geo.toRect();
-            log(c.WLR_DEBUG, "sandwm: tile window={d} -> {d},{d} {d}x{d}", .{
-                t.id,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-            });
-            c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
-            _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, rect.width, rect.height);
-            self.protocols.syncToplevelOutput(t);
+        } else {
+            t.anim.snap(animation.RectF.fromRect(rect), t.desiredOpacity());
         }
-        self.scheduleAllOutputFrames();
+        const cur = t.anim.current_geo.toRect();
+        c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
+        _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, rect.width, rect.height);
+        self.protocols.syncToplevelOutput(t);
     }
 
     pub fn scheduleAllOutputFrames(self: *Server) void {
@@ -1001,17 +1251,8 @@ pub const Server = struct {
 
     pub fn toggleFocusedFloating(self: *Server) void {
         const t = self.focused orelse return;
-        t.floating = !t.floating;
-        if (t.floating) {
-            const geo = t.xdg_surface.geometry;
-            t.target_geo = .{
-                .x = t.scene_tree.node.x,
-                .y = t.scene_tree.node.y,
-                .width = if (geo.width > 0) geo.width else t.target_geo.width,
-                .height = if (geo.height > 0) geo.height else t.target_geo.height,
-            };
-        }
-        self.arrange();
+        if (t.fullscreen) return;
+        self.setToplevelFloating(t, !t.floating);
     }
 
     /// Called by ConfigRuntime after every successful (re)load so style gap
@@ -1045,6 +1286,9 @@ pub const Server = struct {
         if (self.gles2) |g| {
             g.updateCustomShader(self.runtime.config.style.custom_shader);
         }
+
+        // Start/stop/restart xwayland-satellite when `sand.xwayland` changed.
+        self.syncXwayland();
 
         const now_ns = animation.monotonicNowNs();
         const anim_cfg = self.runtime.config.animations;
@@ -1096,6 +1340,8 @@ pub const Server = struct {
         .evalLua = ipcEvalLua,
         .collectWorkspaces = ipcCollectWorkspaces,
         .collectWindows = ipcCollectWindows,
+        .collectXwayland = ipcCollectXwayland,
+        .toggleFullscreen = ipcToggleFullscreen,
         .quit = ipcQuit,
     };
 
@@ -1104,6 +1350,9 @@ pub const Server = struct {
         .reload = hostReload,
         .spawnShell = hostSpawnShell,
         .spawnArgv = hostSpawnArgv,
+        .spawnOnceShell = hostSpawnOnceShell,
+        .spawnOnceArgv = hostSpawnOnceArgv,
+        .setenv = hostSetenv,
         .focusNext = hostFocusNext,
         .focusPrev = hostFocusPrev,
         .closeFocused = hostCloseFocused,
@@ -1111,6 +1360,9 @@ pub const Server = struct {
         .getWindowTitle = hostGetWindowTitle,
         .closeWindow = hostCloseWindow,
         .setWindowOpacity = hostSetWindowOpacity,
+        .setWindowFloating = hostSetWindowFloating,
+        .setWindowFullscreen = hostSetWindowFullscreen,
+        .toggleFullscreen = hostToggleFullscreen,
         .log = hostLog,
         .setLayout = hostSetLayout,
         .cycleLayout = hostCycleLayout,
@@ -1215,6 +1467,72 @@ fn hostSpawnArgv(ctx: *anyopaque, argv: []const []const u8) void {
     spawnDetached(self.gpa, argv);
 }
 
+fn spawnOnceKey(gpa: std.mem.Allocator, argv: []const []const u8) ?[]u8 {
+    var buffer = std.ArrayList(u8).init(gpa);
+    errdefer buffer.deinit();
+    for (argv, 0..) |arg, i| {
+        if (i != 0) buffer.append(0x1f) catch return null;
+        buffer.appendSlice(arg) catch return null;
+    }
+    return buffer.toOwnedSlice() catch null;
+}
+
+/// Returns true exactly once per distinct command, even across hot reloads.
+fn markSpawnOnce(self: *Server, key: []const u8) bool {
+    if (key.len == 0) return false;
+    if (self.spawn_once_seen.contains(key)) return false;
+    const owned = self.gpa.dupe(u8, key) catch return false;
+    self.spawn_once_seen.put(self.gpa, owned, {}) catch {
+        self.gpa.free(owned);
+        return false;
+    };
+    return true;
+}
+
+fn hostSpawnOnceShell(ctx: *anyopaque, cmd: []const u8) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    if (!markSpawnOnce(self, cmd)) return;
+    spawnDetached(self.gpa, &.{ "/bin/sh", "-c", cmd });
+}
+
+fn hostSpawnOnceArgv(ctx: *anyopaque, argv: []const []const u8) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    if (argv.len == 0) return;
+    const key = spawnOnceKey(self.gpa, argv) orelse return;
+    defer self.gpa.free(key);
+    if (!markSpawnOnce(self, key)) return;
+    spawnDetached(self.gpa, argv);
+}
+
+fn hostSetenv(ctx: *anyopaque, key: []const u8, value: ?[]const u8) void {
+    _ = ctx;
+    if (key.len == 0 or
+        std.mem.indexOfScalar(u8, key, 0) != null or
+        std.mem.indexOfScalar(u8, key, '=') != null)
+    {
+        log(c.WLR_ERROR, "sandwm: sand.setenv rejected invalid variable name", .{});
+        return;
+    }
+    if (value) |v| {
+        if (std.mem.indexOfScalar(u8, v, 0) != null) {
+            log(c.WLR_ERROR, "sandwm: sand.setenv rejected a value containing NUL", .{});
+            return;
+        }
+    }
+
+    const key_z = std.heap.c_allocator.dupeZ(u8, key) catch return;
+    defer std.heap.c_allocator.free(key_z);
+    if (value) |v| {
+        const value_z = std.heap.c_allocator.dupeZ(u8, v) catch return;
+        defer std.heap.c_allocator.free(value_z);
+        if (c.setenv(key_z.ptr, value_z.ptr, 1) != 0) {
+            log(c.WLR_ERROR, "sandwm: sand.setenv failed for '{s}'", .{key});
+        }
+    } else {
+        _ = c.unsetenv(key_z.ptr);
+    }
+}
+
 fn hostFocusNext(ctx: *anyopaque) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     self.cycleFocus();
@@ -1263,6 +1581,21 @@ fn hostSetWindowOpacity(ctx: *anyopaque, window_id: u64, alpha: f32) void {
         }
         self.scheduleAllOutputFrames();
     }
+}
+
+fn hostSetWindowFloating(ctx: *anyopaque, window_id: u64, floating: bool) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.setToplevelFloatingById(window_id, floating);
+}
+
+fn hostSetWindowFullscreen(ctx: *anyopaque, window_id: u64, fullscreen: bool) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.setToplevelFullscreenById(window_id, fullscreen);
+}
+
+fn hostToggleFullscreen(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.toggleFocusedFullscreen();
 }
 
 fn hostSetLayout(ctx: *anyopaque, name: []const u8) void {
@@ -1394,6 +1727,21 @@ fn ipcQuit(ctx: *anyopaque) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     log(c.WLR_INFO, "sandwm: quit requested via IPC", .{});
     c.wl_display_terminate(self.display);
+}
+
+fn ipcCollectXwayland(ctx: *anyopaque) ipc_mod.XwaylandInfo {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    return .{
+        .enabled = self.runtime.config.xwayland.enabled,
+        .running = self.xwayland.isRunning(),
+        .display = self.xwayland.display(),
+        .binary = self.xwayland.binaryName() orelse self.runtime.config.xwayland.binary,
+    };
+}
+
+fn ipcToggleFullscreen(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.toggleFocusedFullscreen();
 }
 
 fn hostLog(ctx: *anyopaque, level: LogLevel, msg: []const u8) void {

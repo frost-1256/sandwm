@@ -70,6 +70,58 @@ pub const BlurConfig = struct {
     passes: u32 = 2,
 };
 
+pub const DEFAULT_XWAYLAND_BINARY = "xwayland-satellite";
+
+/// Xwayland integration (`xwayland-satellite`).
+///
+/// `binary` and `display` are owned only when they were replaced through the
+/// setters; the defaults are string literals and must never be freed.
+pub const XwaylandConfig = struct {
+    enabled: bool = false,
+    binary: []const u8 = DEFAULT_XWAYLAND_BINARY,
+    display: ?[]const u8 = null,
+    binary_owned: bool = false,
+    display_owned: bool = false,
+
+    pub fn deinit(self: *XwaylandConfig, gpa: std.mem.Allocator) void {
+        if (self.binary_owned) gpa.free(self.binary);
+        if (self.display_owned) {
+            if (self.display) |value| gpa.free(value);
+        }
+        self.* = .{};
+    }
+
+    pub fn setBinary(self: *XwaylandConfig, gpa: std.mem.Allocator, value: []const u8) !void {
+        const duped = try gpa.dupe(u8, value);
+        if (self.binary_owned) gpa.free(self.binary);
+        self.binary = duped;
+        self.binary_owned = true;
+    }
+
+    pub fn resetBinary(self: *XwaylandConfig, gpa: std.mem.Allocator) void {
+        if (self.binary_owned) gpa.free(self.binary);
+        self.binary = DEFAULT_XWAYLAND_BINARY;
+        self.binary_owned = false;
+    }
+
+    pub fn setDisplay(self: *XwaylandConfig, gpa: std.mem.Allocator, maybe_value: ?[]const u8) !void {
+        const duped: ?[]u8 = if (maybe_value) |value| try gpa.dupe(u8, value) else null;
+        if (self.display_owned) {
+            if (self.display) |old| gpa.free(old);
+        }
+        self.display = duped;
+        self.display_owned = duped != null;
+    }
+
+    pub fn eql(a: XwaylandConfig, b: XwaylandConfig) bool {
+        if (a.enabled != b.enabled) return false;
+        if (!std.mem.eql(u8, a.binary, b.binary)) return false;
+        if (a.display == null and b.display == null) return true;
+        if (a.display == null or b.display == null) return false;
+        return std.mem.eql(u8, a.display.?, b.display.?);
+    }
+};
+
 pub const ShadowConfig = struct {
     enabled: bool = true,
     range: f32 = 16.0,
@@ -335,6 +387,7 @@ pub const Config = struct {
     layout: LayoutConfig,
     keybinds: std.ArrayListUnmanaged(Keybind) = .{},
     hooks: Hooks = .{},
+    xwayland: XwaylandConfig = .{},
     /// Non-owning handle to the engine whose callbacks/custom easings are stored here.
     engine: ?ScriptEngine = null,
 
@@ -364,6 +417,7 @@ pub const Config = struct {
         self.layout.deinit(self.gpa);
         self.keybinds.deinit(self.gpa);
         self.hooks.deinit(self.gpa);
+        self.xwayland.deinit(self.gpa);
     }
 
     pub fn addKeybind(

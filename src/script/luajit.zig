@@ -7,6 +7,7 @@ const config_mod = @import("../config.zig");
 const engine_mod = @import("engine.zig");
 const layout_types = @import("../layout/types.zig");
 const workspace_mod = @import("../workspace.zig");
+const xwayland_mod = @import("../xwayland.zig");
 
 const Config = config_mod.Config;
 const Color = config_mod.Color;
@@ -451,6 +452,8 @@ pub const LuaJitEngine = struct {
         registerFn(L, "quit", luaSandQuit);
         registerFn(L, "reload", luaSandReload);
         registerFn(L, "spawn", luaSandSpawn);
+        registerFn(L, "spawn_once", luaSandSpawnOnce);
+        registerFn(L, "setenv", luaSandSetenv);
         registerFn(L, "focus_next", luaSandFocusNext);
         registerFn(L, "focus_prev", luaSandFocusPrev);
         registerFn(L, "close_focused", luaSandCloseFocused);
@@ -466,6 +469,7 @@ pub const LuaJitEngine = struct {
         registerFn(L, "swap_prev", luaSandSwapPrev);
         registerFn(L, "swap_master", luaSandSwapMaster);
         registerFn(L, "toggle_floating", luaSandToggleFloating);
+        registerFn(L, "toggle_fullscreen", luaSandToggleFullscreen);
 
         // Attach metatable for `sand.style = ...`, `sand.animations = ...`, `sand.layout = ...`.
         lua.lua_createtable(L, 0, 2);
@@ -767,6 +771,11 @@ fn luaSandNewIndex(L: ?*lua.lua_State) callconv(.c) c_int {
         applyLayoutName(state, cfg, 3);
         return 0;
     }
+    if (std.mem.eql(u8, key, "xwayland")) {
+        const cfg = requireLoadConfig(state, engine);
+        applyXwaylandConfig(state, cfg, 3);
+        return 0;
+    }
 
     lua.lua_rawset(state, 1);
     return 0;
@@ -868,6 +877,89 @@ fn applyLayoutName(L: *lua.lua_State, cfg: *Config, idx: c_int) void {
     cfg.layout.setDefaultLayout(cfg.gpa, name) catch {
         _ = raiseLuaError(L, "out of memory setting layout", .{});
     };
+}
+
+/// Parses `sand.xwayland = true` / `false` / `{ enabled, binary, display }`.
+fn applyXwaylandConfig(L: *lua.lua_State, cfg: *Config, idx: c_int) void {
+    const kind = lua.lua_type(L, idx);
+    if (kind == lua.LUA_TBOOLEAN) {
+        cfg.xwayland.enabled = lua.lua_toboolean(L, idx) != 0;
+        cfg.xwayland.resetBinary(cfg.gpa);
+        cfg.xwayland.setDisplay(cfg.gpa, null) catch {
+            _ = raiseLuaError(L, "out of memory resetting xwayland display", .{});
+        };
+        return;
+    }
+    if (kind == lua.LUA_TNIL) {
+        cfg.xwayland.deinit(cfg.gpa);
+        return;
+    }
+    if (kind != lua.LUA_TTABLE) {
+        _ = raiseLuaError(L, "sand.xwayland must be a boolean or table", .{});
+        return;
+    }
+
+    const abs_idx = toAbsIndex(L, idx);
+
+    lua.lua_getfield(L, abs_idx, "enabled");
+    if (lua.lua_type(L, -1) != lua.LUA_TNIL) {
+        cfg.xwayland.enabled = readBool(L, -1, "xwayland.enabled");
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "binary");
+    switch (lua.lua_type(L, -1)) {
+        lua.LUA_TNIL => {},
+        lua.LUA_TSTRING => {
+            const value = luaToSlice(L, -1) orelse "";
+            if (value.len == 0) {
+                luaPop(L, 1);
+                _ = raiseLuaError(L, "xwayland.binary cannot be empty", .{});
+                return;
+            }
+            cfg.xwayland.setBinary(cfg.gpa, value) catch {
+                luaPop(L, 1);
+                _ = raiseLuaError(L, "out of memory setting xwayland.binary", .{});
+                return;
+            };
+        },
+        else => {
+            luaPop(L, 1);
+            _ = raiseLuaError(L, "xwayland.binary must be a string", .{});
+            return;
+        },
+    }
+    luaPop(L, 1);
+
+    lua.lua_getfield(L, abs_idx, "display");
+    switch (lua.lua_type(L, -1)) {
+        lua.LUA_TNIL => {
+            cfg.xwayland.setDisplay(cfg.gpa, null) catch {
+                luaPop(L, 1);
+                _ = raiseLuaError(L, "out of memory setting xwayland.display", .{});
+                return;
+            };
+        },
+        lua.LUA_TSTRING => {
+            const value = luaToSlice(L, -1) orelse "";
+            if (xwayland_mod.parseDisplayNumber(value) == null) {
+                luaPop(L, 1);
+                _ = raiseLuaError(L, "xwayland.display must look like ':0'", .{});
+                return;
+            }
+            cfg.xwayland.setDisplay(cfg.gpa, value) catch {
+                luaPop(L, 1);
+                _ = raiseLuaError(L, "out of memory setting xwayland.display", .{});
+                return;
+            };
+        },
+        else => {
+            luaPop(L, 1);
+            _ = raiseLuaError(L, "xwayland.display must be a string or nil", .{});
+            return;
+        },
+    }
+    luaPop(L, 1);
 }
 
 fn applyStyleTable(L: *lua.lua_State, engine: *LuaJitEngine, cfg: *Config, table_idx: c_int) void {
@@ -1424,14 +1516,52 @@ fn luaSandToggleFloating(L: ?*lua.lua_State) callconv(.c) c_int {
     return 0;
 }
 
-fn luaSandSpawn(L: ?*lua.lua_State) callconv(.c) c_int {
+fn luaSandToggleFullscreen(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.toggleFullscreen();
+    return 0;
+}
+
+fn luaSandSetenv(L: ?*lua.lua_State) callconv(.c) c_int {
     const state = L.?;
+    const engine = getEngine(state);
+
+    const key = luaToSlice(state, 1) orelse {
+        return raiseLuaError(state, "sand.setenv expects a variable name string", .{});
+    };
+    if (key.len == 0) {
+        return raiseLuaError(state, "sand.setenv variable name cannot be empty", .{});
+    }
+
+    const value: ?[]const u8 = switch (lua.lua_type(state, 2)) {
+        lua.LUA_TNIL => null,
+        lua.LUA_TSTRING => luaToSlice(state, 2),
+        else => return raiseLuaError(state, "sand.setenv value must be a string or nil", .{}),
+    };
+    engine.host.setenv(key, value);
+    return 0;
+}
+
+fn luaSandSpawn(L: ?*lua.lua_State) callconv(.c) c_int {
+    return spawnCommand(L.?, .spawn);
+}
+
+fn luaSandSpawnOnce(L: ?*lua.lua_State) callconv(.c) c_int {
+    return spawnCommand(L.?, .spawn_once);
+}
+
+const SpawnMode = enum { spawn, spawn_once };
+
+fn spawnCommand(state: *lua.lua_State, mode: SpawnMode) c_int {
     const engine = getEngine(state);
 
     const t = lua.lua_type(state, 1);
     if (t == lua.LUA_TSTRING) {
         const cmd = luaToSlice(state, 1).?;
-        engine.host.spawnShell(cmd);
+        switch (mode) {
+            .spawn => engine.host.spawnShell(cmd),
+            .spawn_once => engine.host.spawnOnceShell(cmd),
+        }
         return 0;
     }
     if (t == lua.LUA_TTABLE) {
@@ -1442,6 +1572,8 @@ fn luaSandSpawn(L: ?*lua.lua_State) callconv(.c) c_int {
         const argv = engine.gpa.alloc([]const u8, len) catch {
             return raiseLuaError(state, "out of memory in sand.spawn", .{});
         };
+        defer engine.gpa.free(argv);
+
         var valid = true;
         var i: usize = 0;
         while (i < len) : (i += 1) {
@@ -1456,11 +1588,12 @@ fn luaSandSpawn(L: ?*lua.lua_State) callconv(.c) c_int {
             }
         }
         if (!valid) {
-            engine.gpa.free(argv);
             return raiseLuaError(state, "sand.spawn table entries must all be strings", .{});
         }
-        engine.host.spawnArgv(argv);
-        engine.gpa.free(argv);
+        switch (mode) {
+            .spawn => engine.host.spawnArgv(argv),
+            .spawn_once => engine.host.spawnOnceArgv(argv),
+        }
         return 0;
     }
 
@@ -1510,6 +1643,14 @@ fn luaWindowIndex(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushcclosure(state, luaWindowSetOpacity, 0);
         return 1;
     }
+    if (std.mem.eql(u8, key, "set_floating")) {
+        lua.lua_pushcclosure(state, luaWindowSetFloating, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "set_fullscreen")) {
+        lua.lua_pushcclosure(state, luaWindowSetFullscreen, 0);
+        return 1;
+    }
 
     lua.lua_pushnil(state);
     return 1;
@@ -1536,5 +1677,27 @@ fn luaWindowSetOpacity(L: ?*lua.lua_State) callconv(.c) c_int {
     }
     const alpha: f32 = @floatCast(std.math.clamp(raw_alpha, 0.0, 1.0));
     engine.host.setWindowOpacity(ud.id, alpha);
+    return 0;
+}
+
+fn luaWindowSetFloating(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    if (lua.lua_type(state, 2) != lua.LUA_TBOOLEAN) {
+        return raiseLuaError(state, "win:set_floating expects a boolean", .{});
+    }
+    engine.host.setWindowFloating(ud.id, lua.lua_toboolean(state, 2) != 0);
+    return 0;
+}
+
+fn luaWindowSetFullscreen(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    if (lua.lua_type(state, 2) != lua.LUA_TBOOLEAN) {
+        return raiseLuaError(state, "win:set_fullscreen expects a boolean", .{});
+    }
+    engine.host.setWindowFullscreen(ud.id, lua.lua_toboolean(state, 2) != 0);
     return 0;
 }
