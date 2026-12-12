@@ -1,0 +1,14 @@
+# Zig build artifacts
+.zig-cache/
+zig-cache/
+zig-out/
+
+# Nix / direnv
+result
+result-*
+.direnv/
+
+# Editor / OS noise
+*.swp
+*~
+.DS_Store

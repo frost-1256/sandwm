@@ -1,0 +1,132 @@
+//! Output hotplug handling: configure each new wlr_output, attach a
+//! wlr_scene_output and render on the output's frame signal.
+
+const std = @import("std");
+const c = @import("c.zig").c;
+const server_mod = @import("server.zig");
+const Server = server_mod.Server;
+const log = server_mod.log;
+
+pub const Output = struct {
+    server: *Server,
+    wlr_output: *c.wlr_output,
+    scene_output: *c.wlr_scene_output,
+
+    frame: c.wl_listener = undefined,
+    request_state: c.wl_listener = undefined,
+    destroy: c.wl_listener = undefined,
+};
+
+pub fn handleNewOutput(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    const server: *Server = @fieldParentPtr("new_output", listener.?);
+    const wlr_output: *c.wlr_output = @ptrCast(@alignCast(data.?));
+
+    if (!c.wlr_output_init_render(wlr_output, server.wlr_allocator, server.renderer)) {
+        log(c.WLR_ERROR, "sandwm: failed to initialize rendering for output", .{});
+        return;
+    }
+
+    var state: c.wlr_output_state = undefined;
+    c.wlr_output_state_init(&state);
+    defer c.wlr_output_state_finish(&state);
+
+    c.wlr_output_state_set_enabled(&state, true);
+
+    const mode = c.wlr_output_preferred_mode(wlr_output);
+    if (mode != null) {
+        c.wlr_output_state_set_mode(&state, mode);
+    } else if (wlr_output.width == 0 or wlr_output.height == 0) {
+        // Headless outputs may not advertise a mode list at all.
+        c.wlr_output_state_set_custom_mode(&state, 1280, 720, 0);
+    }
+
+    if (!c.wlr_output_commit_state(wlr_output, &state)) {
+        log(c.WLR_ERROR, "sandwm: failed to commit initial output state", .{});
+        return;
+    }
+
+    const output = server.gpa.create(Output) catch {
+        log(c.WLR_ERROR, "sandwm: out of memory while adding output", .{});
+        return;
+    };
+    output.* = .{
+        .server = server,
+        .wlr_output = wlr_output,
+        .scene_output = undefined,
+    };
+
+    const layout_output = c.wlr_output_layout_add_auto(server.output_layout, wlr_output);
+    if (layout_output == null) {
+        log(c.WLR_ERROR, "sandwm: failed to add output to layout", .{});
+        server.gpa.destroy(output);
+        return;
+    }
+
+    const scene_output = c.wlr_scene_output_create(server.scene, wlr_output);
+    if (scene_output == null) {
+        log(c.WLR_ERROR, "sandwm: failed to create scene output", .{});
+        server.gpa.destroy(output);
+        return;
+    }
+    output.scene_output = scene_output;
+    c.wlr_scene_output_layout_add_output(server.scene_layout, layout_output, scene_output);
+
+    server.outputs.append(server.gpa, output) catch {
+        log(c.WLR_ERROR, "sandwm: out of memory while tracking output", .{});
+        c.wlr_scene_output_destroy(scene_output);
+        server.gpa.destroy(output);
+        return;
+    };
+
+    output.frame.notify = handleFrame;
+    c.wl_signal_add(&wlr_output.events.frame, &output.frame);
+    output.request_state.notify = handleRequestState;
+    c.wl_signal_add(&wlr_output.events.request_state, &output.request_state);
+    output.destroy.notify = handleDestroy;
+    c.wl_signal_add(&wlr_output.events.destroy, &output.destroy);
+
+    const name = std.mem.span(@as([*:0]const u8, @ptrCast(wlr_output.name)));
+    log(c.WLR_INFO, "sandwm: new output {s} ({d}x{d})", .{
+        name,
+        wlr_output.width,
+        wlr_output.height,
+    });
+}
+
+fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const output: *Output = @fieldParentPtr("frame", listener.?);
+    if (output.server.shutting_down) return;
+
+    _ = c.wlr_scene_output_commit(output.scene_output, null);
+
+    var now: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &now);
+    c.wlr_scene_output_send_frame_done(output.scene_output, &now);
+}
+
+fn handleRequestState(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    const output: *Output = @fieldParentPtr("request_state", listener.?);
+    if (output.server.shutting_down) return;
+    const event: *c.wlr_output_event_request_state = @ptrCast(@alignCast(data.?));
+    _ = c.wlr_output_commit_state(output.wlr_output, event.state);
+}
+
+fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const output: *Output = @fieldParentPtr("destroy", listener.?);
+    const server = output.server;
+
+    c.wl_list_remove(&output.frame.link);
+    c.wl_list_remove(&output.request_state.link);
+    c.wl_list_remove(&output.destroy.link);
+
+    for (server.outputs.items, 0..) |item, i| {
+        if (item == output) {
+            _ = server.outputs.orderedRemove(i);
+            break;
+        }
+    }
+
+    server.gpa.destroy(output);
+}
