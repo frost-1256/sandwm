@@ -24,6 +24,13 @@ pub const ConfigRuntime = struct {
     reload_pending: bool = false,
     apply_ctx: ?*anyopaque = null,
     apply_fn: ?*const fn (ctx: *anyopaque) void = null,
+    /// Memoizes the most recently evaluated easing sample. Bulk relayouts and
+    /// fades advance every window with the same timestamp, so a custom Lua
+    /// easing callback is invoked once per frame instead of once per window.
+    easing_cache_t: ?f32 = null,
+    easing_cache_value: f32 = 0.0,
+    easing_cache_hits: u64 = 0,
+    easing_cache_misses: u64 = 0,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -146,6 +153,7 @@ pub const ConfigRuntime = struct {
 
         self.config = new_config;
         self.engine = new_engine;
+        self.invalidateEasingCache();
 
         old_config.deinit();
         if (old_engine) |eng| eng.deinit();
@@ -223,8 +231,26 @@ pub const ConfigRuntime = struct {
         return result;
     }
 
-    pub fn evalEasing(self: *const ConfigRuntime, t: f32) f32 {
-        return self.config.evalEasing(t);
+    /// Drops the memoized easing sample, e.g. after the animation config (and
+    /// therefore the easing function) was replaced by a hot reload.
+    pub fn invalidateEasingCache(self: *ConfigRuntime) void {
+        self.easing_cache_t = null;
+    }
+
+    pub fn evalEasing(self: *ConfigRuntime, t: f32) f32 {
+        const clamped = std.math.clamp(t, 0.0, 1.0);
+        if (self.easing_cache_t) |cached| {
+            if (cached == clamped) {
+                self.easing_cache_hits += 1;
+                return self.easing_cache_value;
+            }
+        }
+
+        self.easing_cache_misses += 1;
+        const value = self.config.evalEasing(clamped);
+        self.easing_cache_t = clamped;
+        self.easing_cache_value = value;
+        return value;
     }
 
     /// Evaluates the configured `focus_follows_mouse` policy for a hovered window.

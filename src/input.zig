@@ -206,11 +206,14 @@ fn dispatchKeybinding(
 }
 
 fn symsMatch(syms: []const c.xkb_keysym_t, target: c.xkb_keysym_t) bool {
+    // Exact match first: most keybinds (and every simple letter key) hit this
+    // path without paying for any keysym case conversion.
+    for (syms) |sym| {
+        if (sym == target) return true;
+    }
     const target_lower = c.xkb_keysym_to_lower(target);
     for (syms) |sym| {
-        if (sym == target or c.xkb_keysym_to_lower(sym) == target_lower) {
-            return true;
-        }
+        if (c.xkb_keysym_to_lower(sym) == target_lower) return true;
     }
     return false;
 }
@@ -388,29 +391,55 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
         return;
     }
 
-    if (layer_mod.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
-        c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
-        c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
-        server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
-        server.last_hover_toplevel_id = null;
-        return;
-    }
+    // Resolve the topmost scene node once, then classify it for layer surfaces
+    // and toplevels. The old code walked the scene graph twice for every
+    // pointer event (1000 Hz mice), once per hit test.
+    var hit_sx: f64 = 0;
+    var hit_sy: f64 = 0;
+    const node_c = c.wlr_scene_node_at(
+        &server.scene.tree.node,
+        server.cursor.x,
+        server.cursor.y,
+        &hit_sx,
+        &hit_sy,
+    );
+    const hit_node: ?*c.wlr_scene_node = if (node_c) |raw| @ptrCast(raw) else null;
 
-    if (toplevel.hitTest(server, server.cursor.x, server.cursor.y)) |hit| {
-        c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
-        c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
-        server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
-
-        const exclusive_layer_focused = if (server.focused_layer) |ls| ls.wantsKeyboardOnMap() else false;
-        if (!exclusive_layer_focused) {
-            server.maybeFocusFollowMouse(hit.toplevel);
+    if (hit_node != null and hasMappedLayerSurface(server)) {
+        if (layer_mod.hitTestFromNode(server, hit_node.?, hit_sx, hit_sy)) |hit| {
+            c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
+            c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
+            server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
+            server.last_hover_toplevel_id = null;
+            return;
         }
-    } else {
-        server.last_hover_toplevel_id = null;
-        c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
-        c.wlr_seat_pointer_clear_focus(server.seat);
-        server.protocols.onPointerFocusChanged(null, 0, 0);
     }
+
+    if (hit_node) |node| {
+        if (toplevel.hitTestFromNode(server, node, hit_sx, hit_sy)) |hit| {
+            c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
+            c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
+            server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
+
+            const exclusive_layer_focused = if (server.focused_layer) |ls| ls.wantsKeyboardOnMap() else false;
+            if (!exclusive_layer_focused) {
+                server.maybeFocusFollowMouse(hit.toplevel);
+            }
+            return;
+        }
+    }
+
+    server.last_hover_toplevel_id = null;
+    c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
+    c.wlr_seat_pointer_clear_focus(server.seat);
+    server.protocols.onPointerFocusChanged(null, 0, 0);
+}
+
+fn hasMappedLayerSurface(server: *const Server) bool {
+    for (server.layer_surfaces.items) |ls| {
+        if (ls.mapped) return true;
+    }
+    return false;
 }
 
 fn resizeToplevel(server: *Server, t: *toplevel.Toplevel) void {

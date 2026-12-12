@@ -63,7 +63,7 @@ const Program = struct {
     }
 
     fn initFrom(id: c.GLuint) Program {
-        return .{
+        const p = Program{
             .id = id,
             .u_proj = c.glGetUniformLocation(id, "u_proj"),
             .u_rect = c.glGetUniformLocation(id, "u_rect"),
@@ -95,6 +95,11 @@ const Program = struct {
             .u_time = c.glGetUniformLocation(id, "u_time"),
             .u_focused = c.glGetUniformLocation(id, "u_focused"),
         };
+        // The sampler always reads texture unit 0; uniform state is stored per
+        // program, so bind it once at link time instead of on every draw call.
+        c.glUseProgram(id);
+        if (p.u_tex >= 0) c.glUniform1i(p.u_tex, 0);
+        return p;
     }
 };
 
@@ -250,6 +255,16 @@ pub const Gles2Renderer = struct {
     custom_shader_source: ?[]u8 = null,
 
     output_buffers: std.ArrayListUnmanaged(OutputBlurBuffers) = .{},
+    /// Toplevel gather buffer reused across frames so rendering does not
+    /// allocate/free an ArrayList on every output frame.
+    visible: std.ArrayListUnmanaged(*Toplevel) = .{},
+
+    /// Cached GL state. Invalidated at the start of every render pass because
+    /// wlroots may leave arbitrary state behind after `begin_render_pass`.
+    current_program: c.GLuint = 0,
+    current_fbo: c.GLuint = std.math.maxInt(c.GLuint),
+    current_viewport_w: i32 = -1,
+    current_viewport_h: i32 = -1,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -284,6 +299,7 @@ pub const Gles2Renderer = struct {
         if (self.custom_shader_source) |src| {
             self.gpa.free(src);
         }
+        self.visible.deinit(self.gpa);
         self.output_buffers.deinit(self.gpa);
         self.gpa.destroy(self);
     }
@@ -423,6 +439,50 @@ pub const Gles2Renderer = struct {
         return &self.output_buffers.items[self.output_buffers.items.len - 1];
     }
 
+    fn useProgram(self: *Gles2Renderer, id: c.GLuint) void {
+        if (self.current_program != id) {
+            c.glUseProgram(id);
+            self.current_program = id;
+        }
+    }
+
+    fn bindFramebuffer(self: *Gles2Renderer, fbo: c.GLuint) void {
+        if (self.current_fbo != fbo) {
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
+            self.current_fbo = fbo;
+        }
+    }
+
+    fn setViewport(self: *Gles2Renderer, width: i32, height: i32) void {
+        if (self.current_viewport_w != width or self.current_viewport_h != height) {
+            c.glViewport(0, 0, width, height);
+            self.current_viewport_w = width;
+            self.current_viewport_h = height;
+        }
+    }
+
+    /// wlroots leaves arbitrary GL state behind after `begin_render_pass`;
+    /// treat every cached value as stale at the start of our frame.
+    fn invalidateGlStateCache(self: *Gles2Renderer) void {
+        self.current_program = std.math.maxInt(c.GLuint);
+        self.current_fbo = std.math.maxInt(c.GLuint);
+        self.current_viewport_w = -1;
+        self.current_viewport_h = -1;
+    }
+
+    fn restoreOutputState(self: *Gles2Renderer, output_fbo: c.GLuint, fb_w: i32, fb_h: i32) void {
+        self.bindFramebuffer(output_fbo);
+        self.setViewport(fb_w, fb_h);
+        c.glDisable(c.GL_SCISSOR_TEST);
+        c.glEnable(c.GL_BLEND);
+        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+        c.glDisableVertexAttribArray(0);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, 0);
+        self.useProgram(0);
+    }
+
     /// Renders the complete compositor frame for `wlr_output` into `state.buffer`.
     /// Must be called while `wlr_output_begin_render_pass` is active (EGL current).
     pub fn renderOutput(
@@ -468,6 +528,11 @@ pub const Gles2Renderer = struct {
         const now_ts = nsToTimespec(now_ns);
         const time_sec: f32 = @floatCast(@as(f64, @floatFromInt(now_ns)) / 1_000_000_000.0);
 
+        self.invalidateGlStateCache();
+        // All custom shaders sample GL_TEXTURE0; set the active unit once per
+        // frame instead of on every textured quad.
+        c.glActiveTexture(c.GL_TEXTURE0);
+
         if (is_locked) {
             c.glBindBuffer(c.GL_ARRAY_BUFFER, self.quad_vbo);
             c.glEnableVertexAttribArray(0);
@@ -477,8 +542,8 @@ pub const Gles2Renderer = struct {
             c.glEnable(c.GL_BLEND);
             c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
 
-            c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
-            c.glViewport(0, 0, fb_w, fb_h);
+            self.bindFramebuffer(output_fbo);
+            self.setViewport(fb_w, fb_h);
             c.glClearColor(0.0, 0.0, 0.0, 1.0);
             c.glClear(c.GL_COLOR_BUFFER_BIT);
 
@@ -501,24 +566,22 @@ pub const Gles2Renderer = struct {
                 );
             }
 
-            c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
-            c.glViewport(0, 0, fb_w, fb_h);
-            c.glDisable(c.GL_SCISSOR_TEST);
-            c.glEnable(c.GL_BLEND);
-            c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-            c.glDisableVertexAttribArray(0);
-            c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
-            c.glActiveTexture(c.GL_TEXTURE0);
-            c.glBindTexture(c.GL_TEXTURE_2D, 0);
-            c.glUseProgram(0);
+            self.restoreOutputState(output_fbo, fb_w, fb_h);
             return;
         }
 
-        // Gather visible toplevels in bottom-to-top scene order.
-        var visible = std.ArrayListUnmanaged(*Toplevel){};
-        defer visible.deinit(self.gpa);
+        // Gather visible toplevels in bottom-to-top scene order. The buffer is
+        // retained across frames to avoid a heap allocation per output frame.
+        const visible = &self.visible;
+        visible.clearRetainingCapacity();
 
         var any_translucent = false;
+        var fullscreen_cover = false;
+        const out_x_f: f32 = @floatFromInt(out_box.x);
+        const out_y_f: f32 = @floatFromInt(out_box.y);
+        const out_w_f: f32 = @floatFromInt(out_box.width);
+        const out_h_f: f32 = @floatFromInt(out_box.height);
+
         const head = &windows_tree.children;
         var link = head.next;
         while (link != null and link != head) : (link = link.*.next) {
@@ -528,11 +591,22 @@ pub const Gles2Renderer = struct {
                 const t: *Toplevel = @ptrCast(@alignCast(ptr));
                 if (!t.mapped or t.workspace != active_workspace) continue;
                 visible.append(self.gpa, t) catch break;
-                if (t.anim.current_opacity < 0.999) any_translucent = true;
+
+                if (t.fullscreen) {
+                    if (rectCoversOutput(t.anim.current_geo, out_x_f, out_y_f, out_w_f, out_h_f, t.anim.current_opacity)) {
+                        fullscreen_cover = true;
+                    }
+                } else if (t.anim.current_opacity < 0.999 and
+                    windowIntersectsOutput(t.anim.current_geo, out_x_f, out_y_f, out_w_f, out_h_f))
+                {
+                    // Only translucent windows actually visible on this output
+                    // need the offscreen blur path.
+                    any_translucent = true;
+                }
             }
         }
 
-        const blur_wanted = style.blur.enabled and style.blur.passes > 0 and style.blur.radius > 0.0 and any_translucent;
+        const blur_wanted = !fullscreen_cover and needsBackdropBlur(style.blur, any_translucent);
         var blur_bufs: ?*OutputBlurBuffers = null;
         if (blur_wanted) {
             if (self.getOrCreateOutputBuffers(wlr_output)) |bufs| {
@@ -552,8 +626,38 @@ pub const Gles2Renderer = struct {
         c.glEnable(c.GL_BLEND);
         c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
 
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
-        c.glViewport(0, 0, fb_w, fb_h);
+        self.bindFramebuffer(target_fbo);
+        self.setViewport(fb_w, fb_h);
+
+        // Fullscreen occlusion culling: a visible fullscreen window covers the
+        // background, BACKGROUND/BOTTOM/TOP layer surfaces and every normal
+        // window. Only the fullscreen windows themselves and OVERLAY surfaces
+        // (launchers/notifications) can be seen, so skip everything else --
+        // including the whole offscreen blur pipeline.
+        if (fullscreen_cover) {
+            const bg = extractPaintColors(style.background).c0;
+            c.glClearColor(bg.r, bg.g, bg.b, bg.a);
+            c.glClear(c.GL_COLOR_BUFFER_BIT);
+
+            for (visible.items) |t| {
+                if (!t.fullscreen) continue;
+                self.drawFullscreenToplevel(wlr_output, &proj, out_box, t, focused_toplevel, time_sec, now_ts);
+            }
+
+            self.drawLayerSurfaces(
+                wlr_output,
+                layers,
+                out_box,
+                &proj,
+                time_sec,
+                now_ts,
+                layer_mod.LAYER_OVERLAY,
+                layer_mod.LAYER_OVERLAY,
+            );
+
+            self.restoreOutputState(output_fbo, fb_w, fb_h);
+            return;
+        }
 
         // 1. Background (solid or gradient), then BACKGROUND/BOTTOM layer
         // surfaces (wallpapers, docks, status bars below windows).
@@ -590,8 +694,8 @@ pub const Gles2Renderer = struct {
 
         // 3. Blit offscreen blurred scene buffer back to the output swapchain FBO.
         if (blur_bufs) |bufs| {
-            c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
-            c.glViewport(0, 0, fb_w, fb_h);
+            self.bindFramebuffer(output_fbo);
+            self.setViewport(fb_w, fb_h);
             c.glDisable(c.GL_BLEND);
             self.drawBlit(bufs.scene_tex, @floatFromInt(fb_w), @floatFromInt(fb_h));
 
@@ -615,8 +719,8 @@ pub const Gles2Renderer = struct {
 
         // 5. Fullscreen windows cover the output above TOP layers, but stay
         // below OVERLAY (launchers/notifications) and the session lock.
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
-        c.glViewport(0, 0, fb_w, fb_h);
+        self.bindFramebuffer(output_fbo);
+        self.setViewport(fb_w, fb_h);
         c.glEnable(c.GL_BLEND);
         c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
         for (visible.items) |t| {
@@ -637,16 +741,7 @@ pub const Gles2Renderer = struct {
         );
 
         // Restore clean GL state for `wlr_output_add_software_cursors_to_render_pass`.
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, output_fbo);
-        c.glViewport(0, 0, fb_w, fb_h);
-        c.glDisable(c.GL_SCISSOR_TEST);
-        c.glEnable(c.GL_BLEND);
-        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-        c.glDisableVertexAttribArray(0);
-        c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
-        c.glActiveTexture(c.GL_TEXTURE0);
-        c.glBindTexture(c.GL_TEXTURE_2D, 0);
-        c.glUseProgram(0);
+        self.restoreOutputState(output_fbo, fb_w, fb_h);
     }
 
     fn drawToplevelWindow(
@@ -693,7 +788,7 @@ pub const Gles2Renderer = struct {
         const is_focused = focused_toplevel == t;
 
         // 2a. Drop shadow.
-        if (style.shadow.enabled and style.shadow.range > 0.0 and style.shadow.color.a > 0.001) {
+        if (eff_op > 0.001 and style.shadow.enabled and style.shadow.range > 0.0 and style.shadow.color.a > 0.001) {
             self.drawShadow(proj, wx, wy, ww, wh, radius, eff_op, style.shadow);
         }
 
@@ -701,8 +796,8 @@ pub const Gles2Renderer = struct {
         if (blur_bufs) |bufs| {
             if (eff_op < 0.999 and self.blur_down_prog.id != 0 and self.blur_up_prog.id != 0 and self.rounded_blur_prog.id != 0) {
                 const blurred_tex = self.runDualKawaseBlur(bufs, style.blur.radius);
-                c.glBindFramebuffer(c.GL_FRAMEBUFFER, target_fbo);
-                c.glViewport(0, 0, fb_w, fb_h);
+                self.bindFramebuffer(target_fbo);
+                self.setViewport(fb_w, fb_h);
                 c.glEnable(c.GL_BLEND);
                 c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
                 self.drawRoundedBlur(
@@ -736,7 +831,7 @@ pub const Gles2Renderer = struct {
         c.wlr_xdg_surface_for_each_surface(t.xdg_surface, drawSurfaceCallback, &surface_ctx);
 
         // 2d. Gradient border.
-        if (bw > 0.0) {
+        if (bw > 0.0 and eff_op > 0.001) {
             const border_paint = if (is_focused) style.border_active else style.border_inactive;
             self.drawBorder(proj, wx, wy, ww, wh, bw, radius, eff_op, border_paint);
         }
@@ -785,13 +880,13 @@ pub const Gles2Renderer = struct {
         eff_h: f32,
         paint: BorderColor,
     ) void {
-        const p = self.background_prog;
+        const p = &self.background_prog;
         if (p.id == 0) return;
 
         const colors = extractPaintColors(paint);
         const dir = angleDir(colors.angle_deg);
 
-        c.glUseProgram(p.id);
+        self.useProgram(p.id);
         setCommonQuadUniforms(p, proj, 0, 0, eff_w, eff_h, 0, 0, 1, 1);
         if (p.u_color0 >= 0) c.glUniform4f(p.u_color0, colors.c0.r, colors.c0.g, colors.c0.b, colors.c0.a);
         if (p.u_color1 >= 0) c.glUniform4f(p.u_color1, colors.c1.r, colors.c1.g, colors.c1.b, colors.c1.a);
@@ -810,7 +905,7 @@ pub const Gles2Renderer = struct {
         opacity: f32,
         shadow: config_mod.ShadowConfig,
     ) void {
-        const p = self.shadow_prog;
+        const p = &self.shadow_prog;
         if (p.id == 0) return;
 
         const range = @max(shadow.range, 1.0);
@@ -819,7 +914,7 @@ pub const Gles2Renderer = struct {
         const qw = ww + range * 2.0;
         const qh = wh + range * 2.0;
 
-        c.glUseProgram(p.id);
+        self.useProgram(p.id);
         setCommonQuadUniforms(p, proj, qx, qy, qw, qh, 0, 0, 1, 1);
         if (p.u_quad_size >= 0) c.glUniform2f(p.u_quad_size, qw, qh);
         if (p.u_box_size >= 0) c.glUniform2f(p.u_box_size, ww, wh);
@@ -842,9 +937,7 @@ pub const Gles2Renderer = struct {
         var src_w = bufs.fb_width;
         var src_h = bufs.fb_height;
 
-        c.glUseProgram(self.blur_down_prog.id);
-        c.glActiveTexture(c.GL_TEXTURE0);
-        if (self.blur_down_prog.u_tex >= 0) c.glUniform1i(self.blur_down_prog.u_tex, 0);
+        self.useProgram(self.blur_down_prog.id);
         if (self.blur_down_prog.u_offset >= 0) c.glUniform1f(self.blur_down_prog.u_offset, offset);
 
         var i: usize = 0;
@@ -855,11 +948,11 @@ pub const Gles2Renderer = struct {
             const dst_h_f: f32 = @floatFromInt(dst_h);
             const ortho = buildOrthoProjection(dst_w_f, dst_h_f);
 
-            c.glBindFramebuffer(c.GL_FRAMEBUFFER, bufs.mip_fbos[i]);
-            c.glViewport(0, 0, dst_w, dst_h);
+            self.bindFramebuffer(bufs.mip_fbos[i]);
+            self.setViewport(dst_w, dst_h);
             c.glBindTexture(c.GL_TEXTURE_2D, src_tex);
 
-            setCommonQuadUniforms(self.blur_down_prog, &ortho, 0, 0, dst_w_f, dst_h_f, 0, 0, 1, 1);
+            setCommonQuadUniforms(&self.blur_down_prog, &ortho, 0, 0, dst_w_f, dst_h_f, 0, 0, 1, 1);
             if (self.blur_down_prog.u_halfpixel >= 0) {
                 c.glUniform2f(
                     self.blur_down_prog.u_halfpixel,
@@ -876,8 +969,7 @@ pub const Gles2Renderer = struct {
 
         // Upsample chain: mip[passes-1] -> ... -> mip[0]
         if (passes > 1) {
-            c.glUseProgram(self.blur_up_prog.id);
-            if (self.blur_up_prog.u_tex >= 0) c.glUniform1i(self.blur_up_prog.u_tex, 0);
+            self.useProgram(self.blur_up_prog.id);
             if (self.blur_up_prog.u_offset >= 0) c.glUniform1f(self.blur_up_prog.u_offset, offset);
 
             var level: usize = passes - 1;
@@ -889,11 +981,11 @@ pub const Gles2Renderer = struct {
                 const dst_h_f: f32 = @floatFromInt(dst_h);
                 const ortho = buildOrthoProjection(dst_w_f, dst_h_f);
 
-                c.glBindFramebuffer(c.GL_FRAMEBUFFER, bufs.mip_fbos[dst_idx]);
-                c.glViewport(0, 0, dst_w, dst_h);
+                self.bindFramebuffer(bufs.mip_fbos[dst_idx]);
+                self.setViewport(dst_w, dst_h);
                 c.glBindTexture(c.GL_TEXTURE_2D, bufs.mip_texs[level]);
 
-                setCommonQuadUniforms(self.blur_up_prog, &ortho, 0, 0, dst_w_f, dst_h_f, 0, 0, 1, 1);
+                setCommonQuadUniforms(&self.blur_up_prog, &ortho, 0, 0, dst_w_f, dst_h_f, 0, 0, 1, 1);
                 if (self.blur_up_prog.u_halfpixel >= 0) {
                     c.glUniform2f(
                         self.blur_up_prog.u_halfpixel,
@@ -905,7 +997,6 @@ pub const Gles2Renderer = struct {
             }
         }
 
-        c.glBindTexture(c.GL_TEXTURE_2D, 0);
         return bufs.mip_texs[0];
     }
 
@@ -921,19 +1012,16 @@ pub const Gles2Renderer = struct {
         wh: f32,
         radius: f32,
     ) void {
-        const p = self.rounded_blur_prog;
+        const p = &self.rounded_blur_prog;
         if (p.id == 0) return;
 
-        c.glUseProgram(p.id);
-        c.glActiveTexture(c.GL_TEXTURE0);
+        self.useProgram(p.id);
         c.glBindTexture(c.GL_TEXTURE_2D, blurred_tex);
         setCommonQuadUniforms(p, proj, wx, wy, ww, wh, 0, 0, 1, 1);
-        if (p.u_tex >= 0) c.glUniform1i(p.u_tex, 0);
         if (p.u_fb_size >= 0) c.glUniform2f(p.u_fb_size, fb_w, fb_h);
         if (p.u_size >= 0) c.glUniform2f(p.u_size, ww, wh);
         if (p.u_radius >= 0) c.glUniform1f(p.u_radius, radius);
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
-        c.glBindTexture(c.GL_TEXTURE_2D, 0);
     }
 
     fn drawBorder(
@@ -948,14 +1036,14 @@ pub const Gles2Renderer = struct {
         opacity: f32,
         paint: BorderColor,
     ) void {
-        const p = self.border_prog;
+        const p = &self.border_prog;
         if (p.id == 0) return;
 
         const colors = extractPaintColors(paint);
         const dir = angleDir(colors.angle_deg);
         const radius_outer: f32 = if (radius_inner > 0.001) radius_inner + bw else 0.0;
 
-        c.glUseProgram(p.id);
+        self.useProgram(p.id);
         setCommonQuadUniforms(p, proj, wx - bw, wy - bw, ww + 2.0 * bw, wh + 2.0 * bw, 0, 0, 1, 1);
         if (p.u_outer_size >= 0) c.glUniform2f(p.u_outer_size, ww + 2.0 * bw, wh + 2.0 * bw);
         if (p.u_inner_size >= 0) c.glUniform2f(p.u_inner_size, ww, wh);
@@ -969,17 +1057,14 @@ pub const Gles2Renderer = struct {
     }
 
     fn drawBlit(self: *Gles2Renderer, src_tex: c.GLuint, fb_w: f32, fb_h: f32) void {
-        const p = self.blit_prog;
+        const p = &self.blit_prog;
         if (p.id == 0) return;
         const ortho = buildOrthoProjection(fb_w, fb_h);
 
-        c.glUseProgram(p.id);
-        c.glActiveTexture(c.GL_TEXTURE0);
+        self.useProgram(p.id);
         c.glBindTexture(c.GL_TEXTURE_2D, src_tex);
         setCommonQuadUniforms(p, &ortho, 0, 0, fb_w, fb_h, 0, 0, 1, 1);
-        if (p.u_tex >= 0) c.glUniform1i(p.u_tex, 0);
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
-        c.glBindTexture(c.GL_TEXTURE_2D, 0);
     }
 
     fn drawSurfaceTexture(
@@ -1000,14 +1085,13 @@ pub const Gles2Renderer = struct {
         is_focused: bool,
     ) void {
         const is_oes = attribs.target == c.GL_TEXTURE_EXTERNAL_OES;
-        const prog: Program = if (is_oes)
-            (if (allow_custom and self.custom_oes_prog.id != 0) self.custom_oes_prog else self.rounded_tex_oes_prog)
+        const prog: *const Program = if (is_oes)
+            (if (allow_custom and self.custom_oes_prog.id != 0) &self.custom_oes_prog else &self.rounded_tex_oes_prog)
         else
-            (if (allow_custom and self.custom_prog.id != 0) self.custom_prog else self.rounded_tex_prog);
+            (if (allow_custom and self.custom_prog.id != 0) &self.custom_prog else &self.rounded_tex_prog);
         if (prog.id == 0) return;
 
-        c.glUseProgram(prog.id);
-        c.glActiveTexture(c.GL_TEXTURE0);
+        self.useProgram(prog.id);
         c.glBindTexture(attribs.target, attribs.tex);
         c.glTexParameteri(attribs.target, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
         c.glTexParameteri(attribs.target, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
@@ -1015,7 +1099,6 @@ pub const Gles2Renderer = struct {
         c.glTexParameteri(attribs.target, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
 
         setCommonQuadUniforms(prog, proj, dst.x, dst.y, dst.width, dst.height, tex_u0, tex_v0, tex_du, tex_dv);
-        if (prog.u_tex >= 0) c.glUniform1i(prog.u_tex, 0);
         if (prog.u_size >= 0) c.glUniform2f(prog.u_size, dst.width, dst.height);
         if (prog.u_radius >= 0) c.glUniform1f(prog.u_radius, radius);
         if (prog.u_opacity >= 0) c.glUniform1f(prog.u_opacity, opacity);
@@ -1033,7 +1116,6 @@ pub const Gles2Renderer = struct {
         }
 
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
-        c.glBindTexture(attribs.target, 0);
     }
 
     /// Draws mapped layer surfaces of `wlr_output` whose layer index is in
@@ -1367,7 +1449,7 @@ fn linkProgram(
 }
 
 fn setCommonQuadUniforms(
-    p: Program,
+    p: *const Program,
     proj: *const [9]f32,
     x: f32,
     y: f32,
@@ -1399,6 +1481,35 @@ fn extractPaintColors(paint: BorderColor) PaintColors {
 fn angleDir(angle_deg: f32) [2]f32 {
     const rad = angle_deg * (std.math.pi / 180.0);
     return .{ @cos(rad), @sin(rad) };
+}
+
+/// True when a window rectangle covers the complete output (within half a
+/// pixel) and is fully opaque, i.e. nothing below it can be visible. Used to
+/// cull the background, layer surfaces, normal windows and the whole blur
+/// pipeline while a fullscreen window is shown.
+pub fn rectCoversOutput(geo: RectF, out_x: f32, out_y: f32, out_w: f32, out_h: f32, opacity: f32) bool {
+    if (opacity < 0.999) return false;
+    if (geo.width <= 0.5 or geo.height <= 0.5) return false;
+    return geo.x <= out_x + 0.5 and
+        geo.y <= out_y + 0.5 and
+        geo.x + geo.width >= out_x + out_w - 0.5 and
+        geo.y + geo.height >= out_y + out_h - 0.5;
+}
+
+/// Conservative overlap test between a window rect and an output rect. Windows
+/// outside the output never trigger the offscreen blur path.
+pub fn windowIntersectsOutput(geo: RectF, out_x: f32, out_y: f32, out_w: f32, out_h: f32) bool {
+    if (geo.width <= 0.0 or geo.height <= 0.0) return false;
+    return geo.x < out_x + out_w and
+        geo.x + geo.width > out_x and
+        geo.y < out_y + out_h and
+        geo.y + geo.height > out_y;
+}
+
+/// Backdrop blur is only worth its full-screen down/upsample chain when blur
+/// is enabled *and* at least one translucent window is actually visible.
+pub fn needsBackdropBlur(blur: config_mod.BlurConfig, any_translucent: bool) bool {
+    return blur.enabled and blur.passes > 0 and blur.radius > 0.0 and any_translucent;
 }
 
 pub fn buildOrthoProjection(width: f32, height: f32) [9]f32 {

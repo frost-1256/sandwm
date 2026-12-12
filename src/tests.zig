@@ -1075,11 +1075,13 @@ test "10b. Animation interpolation, completion, disabled snap, and any_active id
     // Midpoint (100ms of 200ms) -> opacity 0.5, still active.
     try std.testing.expect(engine.tick(1_100_000_000, &anim_list, &rt));
     try std.testing.expect(engine.any_active);
+    try std.testing.expectEqual(@as(usize, 1), engine.active_count);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), anim.current_opacity, 0.001);
 
     // Completion (>= 200ms) -> snaps to target and sets any_active = false.
     try std.testing.expect(!engine.tick(1_200_000_000, &anim_list, &rt));
     try std.testing.expect(!engine.any_active);
+    try std.testing.expectEqual(@as(usize, 0), engine.active_count);
     try std.testing.expect(!anim.active);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), anim.current_opacity, 0.001);
 
@@ -1159,6 +1161,84 @@ test "10c. Animation custom Lua easing and safe fallback on Lua error/NaN/Inf" {
         \\}
     , "anim_inf");
     try std.testing.expectApproxEqAbs(expected_mid, rt.evalEasing(0.5), 0.0001);
+}
+
+test "10d. Animation Engine idle tick is O(1) and does not step windows" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\sand.animations = { enabled = true, duration_ms = 200, easing = "linear" }
+    , "anim_idle_o1");
+
+    var anim = animation.WindowAnim{};
+    const r0 = animation.RectF{ .x = 0, .y = 0, .width = 100, .height = 100 };
+    const r1 = animation.RectF{ .x = 100, .y = 0, .width = 200, .height = 200 };
+    anim.snap(r0, 1.0);
+    try std.testing.expect(anim.animateTo(r1, 1.0, rt.config.animations, 1_000_000_000));
+
+    var engine = animation.Engine{};
+    const anim_list = [_]*animation.WindowAnim{&anim};
+
+    // The engine was never marked active: tick must return immediately without
+    // walking the list, so the window geometry stays at its start value.
+    try std.testing.expect(!engine.tick(1_100_000_000, &anim_list, &rt));
+    try std.testing.expectEqual(@as(usize, 0), engine.active_count);
+    try std.testing.expect(animation.RectF.approxEql(anim.current_geo, r0, 0.001));
+
+    // Once marked, the same tick advances the animation.
+    engine.markActive();
+    try std.testing.expect(engine.tick(1_100_000_000, &anim_list, &rt));
+    try std.testing.expectEqual(@as(usize, 1), engine.active_count);
+    try std.testing.expect(anim.current_geo.x > r0.x);
+}
+
+test "10e. Custom Lua easing samples are memoized across a bulk relayout" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\calls = 0
+        \\sand.animations = {
+        \\  enabled = true,
+        \\  duration_ms = 100,
+        \\  easing = function(t) calls = calls + 1 return t * t end,
+        \\}
+    , "anim_easing_memo");
+
+    // Every window animated by one arrange/tick shares the same timestamp, so
+    // repeated samples must come from the cache rather than Lua.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), rt.evalEasing(0.5), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), rt.evalEasing(0.5), 0.0001);
+    try std.testing.expectEqual(@as(u64, 1), rt.easing_cache_hits);
+    try std.testing.expectEqual(@as(u64, 1), rt.easing_cache_misses);
+
+    var calls = try rt.evalLua(std.testing.allocator, "return calls");
+    defer calls.deinit(std.testing.allocator);
+    switch (calls) {
+        .ok => |value| switch (value) {
+            .number => |n| try std.testing.expectApproxEqAbs(@as(f64, 1.0), n, 0.0001),
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    // A different sample misses the cache and invokes Lua once more.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0625), rt.evalEasing(0.25), 0.0001);
+    try std.testing.expectEqual(@as(u64, 1), rt.easing_cache_hits);
+    try std.testing.expectEqual(@as(u64, 2), rt.easing_cache_misses);
+
+    var calls_after = try rt.evalLua(std.testing.allocator, "return calls");
+    defer calls_after.deinit(std.testing.allocator);
+    switch (calls_after) {
+        .ok => |value| switch (value) {
+            .number => |n| try std.testing.expectApproxEqAbs(@as(f64, 2.0), n, 0.0001),
+            else => return error.TestUnexpectedResult,
+        },
+        .err => return error.TestUnexpectedResult,
+    }
 }
 
 test "11. StyleConfig background & custom_shader parsing and hot reload" {
@@ -1259,6 +1339,55 @@ test "12. GLES2 shader sources, OES rewriting, and projection math" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.004), proj[4], 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), proj[6], 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), proj[7], 0.0001);
+}
+
+test "12b. Fullscreen occlusion and blur gating helpers" {
+    const full = animation.RectF{ .x = 0, .y = 0, .width = 1920, .height = 1080 };
+
+    // An opaque rect covering the whole output allows culling everything below.
+    try std.testing.expect(gles2_mod.rectCoversOutput(full, 0, 0, 1920, 1080, 1.0));
+    try std.testing.expect(gles2_mod.rectCoversOutput(
+        animation.RectF{ .x = -1, .y = -1, .width = 1922, .height = 1082 },
+        0,
+        0,
+        1920,
+        1080,
+        1.0,
+    ));
+    // Translucency, partial coverage and thin slivers must not cull.
+    try std.testing.expect(!gles2_mod.rectCoversOutput(full, 0, 0, 1920, 1080, 0.99));
+    try std.testing.expect(!gles2_mod.rectCoversOutput(full, 0, 0, 1921, 1080, 1.0));
+    try std.testing.expect(!gles2_mod.rectCoversOutput(
+        animation.RectF{ .x = 0, .y = 0, .width = 0.4, .height = 1080 },
+        0,
+        0,
+        1920,
+        1080,
+        1.0,
+    ));
+
+    // Windows on another output do not trigger the offscreen blur pipeline.
+    try std.testing.expect(!gles2_mod.windowIntersectsOutput(
+        animation.RectF{ .x = 1930, .y = 0, .width = 400, .height = 400 },
+        0,
+        0,
+        1920,
+        1080,
+    ));
+    try std.testing.expect(gles2_mod.windowIntersectsOutput(
+        animation.RectF{ .x = 1900, .y = 0, .width = 400, .height = 400 },
+        0,
+        0,
+        1920,
+        1080,
+    ));
+
+    const blur = config_mod.BlurConfig{ .enabled = true, .radius = 8.0, .passes = 2 };
+    try std.testing.expect(!gles2_mod.needsBackdropBlur(blur, false));
+    try std.testing.expect(gles2_mod.needsBackdropBlur(blur, true));
+    try std.testing.expect(!gles2_mod.needsBackdropBlur(.{ .enabled = false, .radius = 8.0, .passes = 2 }, true));
+    try std.testing.expect(!gles2_mod.needsBackdropBlur(.{ .enabled = true, .radius = 8.0, .passes = 0 }, true));
+    try std.testing.expect(!gles2_mod.needsBackdropBlur(.{ .enabled = true, .radius = 0.0, .passes = 2 }, true));
 }
 
 // ============================================================================

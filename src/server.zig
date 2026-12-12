@@ -568,6 +568,23 @@ pub const Server = struct {
             self.last_hover_toplevel_id = null;
             return;
         }
+
+        // `disabled` and `always` need no window metadata or Lua call; only a
+        // custom predicate pays for building FocusWindowInfo. This keeps the
+        // 1000 Hz pointer path away from the script engine entirely.
+        switch (self.runtime.config.focus_follows_mouse) {
+            .disabled => {
+                self.last_hover_toplevel_id = null;
+                return;
+            },
+            .always => {
+                self.last_hover_toplevel_id = null;
+                self.focusToplevel(t);
+                return;
+            },
+            .custom => {},
+        }
+
         if (self.last_hover_toplevel_id) |last_id| {
             if (last_id == t.id) return;
         }
@@ -818,28 +835,66 @@ pub const Server = struct {
         }
     }
 
+    /// Windows up to this count are laid out with stack buffers; larger
+    /// workspaces fall back to heap allocation. 64 covers typical desktops
+    /// while keeping the per-arrange stack footprint small (a few KB).
+    pub const arrange_stack_windows: usize = 64;
+
     fn arrangeOnce(self: *Server) void {
         const area = self.layoutArea() orelse return;
         const ws = self.workspaces.activeWorkspace();
 
         // Copy the layout name: a Lua layout callback is allowed to trigger
-        // actions (and thus layout changes) while we are computing.
-        const layout_name = self.gpa.dupe(u8, ws.layout_name) catch return;
-        defer self.gpa.free(layout_name);
+        // actions (and thus layout changes) while we are computing. The
+        // common case (a short layout name) stays on the stack.
+        var layout_name_buf: [64]u8 = undefined;
+        var layout_name_heap: ?[]u8 = null;
+        defer if (layout_name_heap) |buf| self.gpa.free(buf);
+        const layout_name: []const u8 = if (ws.layout_name.len <= layout_name_buf.len) blk: {
+            @memcpy(layout_name_buf[0..ws.layout_name.len], ws.layout_name);
+            break :blk layout_name_buf[0..ws.layout_name.len];
+        } else blk: {
+            layout_name_heap = self.gpa.dupe(u8, ws.layout_name) catch return;
+            break :blk layout_name_heap.?;
+        };
 
-        var order = std.ArrayListUnmanaged(*toplevel.Toplevel){};
-        defer order.deinit(self.gpa);
+        // Gather tiled windows without heap allocation in the common case.
+        var order_stack: [arrange_stack_windows]*toplevel.Toplevel = undefined;
+        var order_overflow: std.ArrayListUnmanaged(*toplevel.Toplevel) = .{};
+        defer order_overflow.deinit(self.gpa);
+        var order_len: usize = 0;
+        var overflowed = false;
 
         for (ws.order.items) |window_id| {
             const t = self.findToplevelById(window_id) orelse continue;
             if (!t.mapped or t.floating or t.fullscreen) continue;
-            order.append(self.gpa, t) catch break;
+
+            if (!overflowed and order_len < order_stack.len) {
+                order_stack[order_len] = t;
+                order_len += 1;
+            } else if (!overflowed) {
+                order_overflow.appendSlice(self.gpa, order_stack[0..order_len]) catch break;
+                order_overflow.append(self.gpa, t) catch break;
+                overflowed = true;
+            } else {
+                order_overflow.append(self.gpa, t) catch break;
+            }
         }
 
-        if (order.items.len > 0) {
-            const infos = self.gpa.alloc(layout_mod.WindowInfo, order.items.len) catch return;
-            defer self.gpa.free(infos);
-            for (order.items, 0..) |t, i| {
+        const order: []const *toplevel.Toplevel = if (overflowed)
+            order_overflow.items
+        else
+            order_stack[0..order_len];
+
+        if (order.len > 0) {
+            var infos_stack: [arrange_stack_windows]layout_mod.WindowInfo = undefined;
+            var infos_heap: ?[]layout_mod.WindowInfo = null;
+            defer if (infos_heap) |buf| self.gpa.free(buf);
+            const infos: []layout_mod.WindowInfo = if (order.len <= infos_stack.len) infos_stack[0..order.len] else blk: {
+                infos_heap = self.gpa.alloc(layout_mod.WindowInfo, order.len) catch return;
+                break :blk infos_heap.?;
+            };
+            for (order, 0..) |t, i| {
                 infos[i] = .{
                     .app_id = toplevelAppId(t),
                     .title = toplevelTitle(t),
@@ -847,8 +902,13 @@ pub const Server = struct {
                 };
             }
 
-            const rects = self.gpa.alloc(layout_mod.Rect, order.items.len) catch return;
-            defer self.gpa.free(rects);
+            var rects_stack: [arrange_stack_windows]layout_mod.Rect = undefined;
+            var rects_heap: ?[]layout_mod.Rect = null;
+            defer if (rects_heap) |buf| self.gpa.free(buf);
+            const rects: []layout_mod.Rect = if (order.len <= rects_stack.len) rects_stack[0..order.len] else blk: {
+                rects_heap = self.gpa.alloc(layout_mod.Rect, order.len) catch return;
+                break :blk rects_heap.?;
+            };
 
             const opts = layout_mod.Options{
                 .gaps_in = self.runtime.config.style.gaps_in,
@@ -876,14 +936,14 @@ pub const Server = struct {
             log(c.WLR_INFO, "sandwm: arrange workspace={d} layout={s} windows={d} area={d}x{d}", .{
                 ws.id,
                 layout_name,
-                order.items.len,
+                order.len,
                 area.width,
                 area.height,
             });
 
             const now_ns = animation.monotonicNowNs();
             const anim_cfg = self.runtime.config.animations;
-            for (order.items, 0..) |t, i| {
+            for (order, 0..) |t, i| {
                 if (i >= written) break;
                 const rect = rects[i];
                 t.target_geo = rect;
@@ -1149,16 +1209,20 @@ pub const Server = struct {
     pub fn tickAnimations(self: *Server, now_ns: u64) bool {
         if (!self.animator.any_active) return false;
         var still_active = false;
+        var active_count: usize = 0;
         for (self.mapped.items) |t| {
+            // Inactive windows cannot move this frame; skipping them avoids a
+            // full mapped-list walk once the bulk animation has settled.
+            if (!t.anim.active) continue;
             if (t.anim.step(now_ns, &self.runtime)) {
                 still_active = true;
+                active_count += 1;
             }
-            if (t.anim.initialized) {
-                const cur = t.anim.current_geo.toRect();
-                c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
-            }
+            const cur = t.anim.current_geo.toRect();
+            c.wlr_scene_node_set_position(&t.scene_tree.node, cur.x, cur.y);
         }
         self.animator.any_active = still_active;
+        self.animator.active_count = active_count;
         return still_active;
     }
 

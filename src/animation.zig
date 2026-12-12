@@ -150,7 +150,7 @@ pub const WindowAnim = struct {
     }
 
     /// Advances this animation to `now_ns`. Returns `true` while still running.
-    pub fn step(self: *WindowAnim, now_ns: u64, runtime: *const ConfigRuntime) bool {
+    pub fn step(self: *WindowAnim, now_ns: u64, runtime: *ConfigRuntime) bool {
         if (!self.active) return false;
 
         if (self.duration_ns == 0 or now_ns >= self.start_ns +| self.duration_ns) {
@@ -183,25 +183,36 @@ pub const WindowAnim = struct {
 /// compositor can stop scheduling frames once `any_active` drops to `false`.
 pub const Engine = struct {
     any_active: bool = false,
+    /// Number of animations that were still running after the last tick.
+    /// `tick()` returns immediately (O(1)) while this is zero, so an idle
+    /// compositor never walks the window list just to find nothing to step.
+    active_count: usize = 0,
 
     pub fn markActive(self: *Engine) void {
         self.any_active = true;
+        if (self.active_count == 0) self.active_count = 1;
     }
 
     pub fn tick(
         self: *Engine,
         now_ns: u64,
         anims: []const *WindowAnim,
-        runtime: *const ConfigRuntime,
+        runtime: *ConfigRuntime,
     ) bool {
-        var still_active = false;
+        if (!self.any_active) {
+            self.active_count = 0;
+            return false;
+        }
+
+        var still_active: usize = 0;
         for (anims) |anim| {
             if (anim.step(now_ns, runtime)) {
-                still_active = true;
+                still_active += 1;
             }
         }
-        self.any_active = still_active;
-        return still_active;
+        self.active_count = still_active;
+        self.any_active = still_active > 0;
+        return self.any_active;
     }
 };
 

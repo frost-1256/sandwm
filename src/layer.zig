@@ -316,7 +316,13 @@ pub fn hitTest(server: *Server, lx: f64, ly: f64) ?Hit {
 
     const node_c = c.wlr_scene_node_at(&server.scene.tree.node, lx, ly, &sx, &sy);
     if (node_c == null) return null;
-    const node: *c.wlr_scene_node = @ptrCast(node_c);
+    return hitTestFromNode(server, @ptrCast(node_c), sx, sy);
+}
+
+/// Classifies an already-resolved scene node. The input hot path resolves the
+/// scene node once and feeds it to both layer and toplevel hit tests instead
+/// of walking the scene graph twice per pointer motion event.
+pub fn hitTestFromNode(server: *Server, node: *c.wlr_scene_node, sx: f64, sy: f64) ?Hit {
     if (node.type != @as(c_uint, @intCast(c.WLR_SCENE_NODE_BUFFER))) return null;
 
     const scene_buffer_c = c.wlr_scene_buffer_from_node(node);
