@@ -240,6 +240,12 @@ pub const Easing = union(enum) {
     custom: CallbackRef,
 };
 
+pub const FocusFollowsMouse = union(enum) {
+    disabled,
+    always,
+    custom: CallbackRef,
+};
+
 pub const AnimationConfig = struct {
     enabled: bool = true,
     duration_ms: u32 = 220,
@@ -389,6 +395,7 @@ pub const Config = struct {
     keybinds: std.ArrayListUnmanaged(Keybind) = .{},
     hooks: Hooks = .{},
     xwayland: XwaylandConfig = .{},
+    focus_follows_mouse: FocusFollowsMouse = .disabled,
     /// Non-owning handle to the engine whose callbacks/custom easings are stored here.
     engine: ?ScriptEngine = null,
 

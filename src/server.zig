@@ -85,6 +85,7 @@ pub const Server = struct {
     layer_surfaces: std.ArrayListUnmanaged(*layer_mod.LayerSurface) = .{},
 
     workspaces: workspace_mod.Manager = undefined,
+    workspaces_initialized: bool = false,
     applied_default_layout: ?[]u8 = null,
     arranging: bool = false,
     arrange_pending: bool = false,
@@ -93,6 +94,9 @@ pub const Server = struct {
     /// Layer surface that currently owns keyboard focus (fuzzel etc.). The
     /// toplevel in `focused` is kept so focus can be restored on unmap.
     focused_layer: ?*layer_mod.LayerSurface = null,
+    /// Caches the id of a hovered toplevel that evaluated focus-follows-mouse to
+    /// `false` so pointer motion inside the same window does not re-invoke Lua.
+    last_hover_toplevel_id: ?u64 = null,
     cursor_mode: CursorMode = .passthrough,
     grabbed: ?*toplevel.Toplevel = null,
     grab_x: f64 = 0,
@@ -281,7 +285,11 @@ pub const Server = struct {
             gpa,
             self.runtime.config.layout.default_layout,
         );
-        errdefer self.workspaces.deinit();
+        self.workspaces_initialized = true;
+        errdefer {
+            self.workspaces.deinit();
+            self.workspaces_initialized = false;
+        }
         self.applied_default_layout = try gpa.dupe(
             u8,
             self.runtime.config.layout.default_layout,
@@ -481,7 +489,7 @@ pub const Server = struct {
 
         self.runtime.deinit();
 
-        self.workspaces.deinit();
+        if (self.workspaces_initialized) self.workspaces.deinit();
         if (self.applied_default_layout) |name| self.gpa.free(name);
 
         self.toplevels.deinit(self.gpa);
@@ -547,6 +555,36 @@ pub const Server = struct {
             self.animator.markActive();
         }
         self.scheduleAllOutputFrames();
+    }
+
+    /// Evaluates focus-follows-mouse for a pointer-hovered toplevel.
+    /// Skips evaluation if already focused or if the same window already
+    /// resolved to `false` without leaving it first.
+    pub fn maybeFocusFollowMouse(self: *Server, t: *toplevel.Toplevel) void {
+        if (self.isLocked()) return;
+        if (!t.mapped or t.workspace != self.workspaces.active) return;
+
+        if (self.focused == t) {
+            self.last_hover_toplevel_id = null;
+            return;
+        }
+        if (self.last_hover_toplevel_id) |last_id| {
+            if (last_id == t.id) return;
+        }
+
+        const ws = self.workspaces.activeWorkspaceConst();
+        const win_info = engine_mod.FocusWindowInfo{
+            .app_id = toplevelAppId(t),
+            .title = toplevelTitle(t),
+            .floating = t.floating,
+            .fullscreen = t.fullscreen,
+        };
+        if (self.runtime.shouldFocusFollowMouse(ws.layout_name, ws.id, win_info)) {
+            self.last_hover_toplevel_id = null;
+            self.focusToplevel(t);
+        } else {
+            self.last_hover_toplevel_id = t.id;
+        }
     }
 
     pub fn notifyKeyboardEnter(self: *Server, surface: *c.wlr_surface) void {
@@ -1136,6 +1174,7 @@ pub const Server = struct {
         }
 
         self.clearFocus();
+        self.last_hover_toplevel_id = null;
         self.arrange();
         self.ensureFocus();
         if (self.focused) |t| c.wlr_scene_node_raise_to_top(&t.scene_tree.node);
@@ -1164,6 +1203,7 @@ pub const Server = struct {
         }
 
         self.clearFocus();
+        self.last_hover_toplevel_id = null;
         self.arrange();
         self.ensureFocus();
         self.protocols.refreshIdleInhibited();
@@ -1177,6 +1217,7 @@ pub const Server = struct {
             return;
         };
         log(c.WLR_INFO, "sandwm: workspace {d} layout={s}", .{ workspace.id, name });
+        self.last_hover_toplevel_id = null;
         self.arrange();
     }
 
@@ -1298,6 +1339,7 @@ pub const Server = struct {
             }
         }
 
+        self.last_hover_toplevel_id = null;
         self.arrange();
         self.scheduleAllOutputFrames();
     }
@@ -1375,6 +1417,8 @@ pub const Server = struct {
         .swapPrev = hostSwapPrev,
         .swapMaster = hostSwapMaster,
         .toggleFloating = hostToggleFloating,
+        .getLayout = hostGetLayout,
+        .getWorkspace = hostGetWorkspace,
     };
 
     pub fn beginInteractive(self: *Server, t: *toplevel.Toplevel, mode: CursorMode, edges: u32) void {
@@ -1647,6 +1691,18 @@ fn hostSwapMaster(ctx: *anyopaque) void {
 fn hostToggleFloating(ctx: *anyopaque) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     self.toggleFocusedFloating();
+}
+
+fn hostGetLayout(ctx: *anyopaque) []const u8 {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    if (!self.workspaces_initialized) return self.runtime.config.layout.default_layout;
+    return self.workspaces.activeWorkspaceConst().layout_name;
+}
+
+fn hostGetWorkspace(ctx: *anyopaque) u32 {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    if (!self.workspaces_initialized) return 1;
+    return self.workspaces.active;
 }
 
 fn ipcReload(ctx: *anyopaque) void {

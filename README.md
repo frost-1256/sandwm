@@ -31,8 +31,9 @@ Phases 1–7 are implemented:
 
 ## Features
 
-- xdg-shell toplevels and popups, focus-follows-click, interactive move/resize
-  for floating windows.
+- xdg-shell toplevels and popups, focus-follows-click and configurable
+  focus-follows-mouse (boolean or Lua predicate), interactive move/resize for
+  floating windows.
 - Tiling layouts:
   - `master` — `master_count` master columns take `master_ratio` of the width,
     remaining windows are stacked vertically on the right.
@@ -198,6 +199,33 @@ Selects the initial layout for every workspace:
 ```lua
 sand.layout = "dwindle"   -- "dwindle", "master", or a custom registered name
 ```
+
+### `sand.focus_follows_mouse`
+
+Controls whether moving the pointer into another window automatically transfers
+keyboard focus (`false` by default, i.e. focus-follows-click). Can also be set
+inside `sand.setup({ focus_follows_mouse = ... })`:
+
+```lua
+sand.focus_follows_mouse = false  -- or nil: disabled (focus-follows-click)
+sand.focus_follows_mouse = true   -- always focus the hovered window
+
+-- Or a predicate evaluated when the cursor enters a different window:
+sand.focus_follows_mouse = function(ctx)
+    return ctx.layout == "dwindle"
+end
+```
+
+The `ctx` table passed to the predicate contains:
+
+- `ctx.layout` — active workspace layout name (e.g. `"dwindle"`, `"master"`),
+- `ctx.workspace` — active workspace number (`1..9`),
+- `ctx.window` — hovered window table `{ app_id, title, floating, fullscreen }`.
+
+If the callback raises a Lua error, sandwm logs the error and safely falls back
+to `false`. While the session is locked, an interactive move/resize is active,
+or an exclusive-keyboard layer surface (such as a launcher) is focused, focus is
+not changed. Moving the cursor onto the background keeps the current focus.
 
 ### `sand.style`
 
@@ -418,6 +446,8 @@ Available actions inside `sand`:
 | `sand.swap_master()` | move focused window to the master slot |
 | `sand.toggle_floating()` | toggle floating for the focused window |
 | `sand.toggle_fullscreen()` | toggle fullscreen for the focused window |
+| `sand.get_layout()` | return the active workspace's layout name |
+| `sand.get_workspace()` | return the active workspace number (`1..9`) |
 
 ### `sand.on`
 
@@ -443,9 +473,10 @@ transient parent (X11 dialogs) or advertise identical non-zero min/max sizes
 (Steam utilities, settings dialogs); they are centered over the parent window
 or the active output. `win:set_floating` can override this per window.
 
-Actions such as `sand.spawn` and `sand.workspace` are also available at the
-top level of `init.lua`; configuration globals (`sand.style`,
-`sand.animations`, `sand.layout`, `sand.bind`, `sand.on`,
+Actions such as `sand.spawn`, `sand.workspace`, `sand.get_layout()`, and
+`sand.get_workspace()` are also available at the top level of `init.lua`;
+configuration globals (`sand.style`, `sand.animations`, `sand.layout`,
+`sand.focus_follows_mouse`, `sand.xwayland`, `sand.bind`, `sand.on`,
 `sand.register_layout`) may only be set while the file is loading. Calling them
 later raises a Lua error instead of corrupting the live configuration.
 

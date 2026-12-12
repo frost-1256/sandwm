@@ -17,6 +17,14 @@ pub const CallbackRef = struct {
     id: i32,
 };
 
+/// Window metadata passed to Lua `focus_follows_mouse` callbacks.
+pub const FocusWindowInfo = struct {
+    app_id: []const u8 = "",
+    title: []const u8 = "",
+    floating: bool = false,
+    fullscreen: bool = false,
+};
+
 pub const HookEvent = enum {
     window_open,
     window_close,
@@ -111,6 +119,8 @@ pub const HostApi = struct {
         swapPrev: *const fn (ctx: *anyopaque) void,
         swapMaster: *const fn (ctx: *anyopaque) void,
         toggleFloating: *const fn (ctx: *anyopaque) void,
+        getLayout: *const fn (ctx: *anyopaque) []const u8,
+        getWorkspace: *const fn (ctx: *anyopaque) u32,
     };
 
     pub fn quit(self: HostApi) void {
@@ -224,6 +234,14 @@ pub const HostApi = struct {
     pub fn toggleFloating(self: HostApi) void {
         self.vtable.toggleFloating(self.ctx);
     }
+
+    pub fn getLayout(self: HostApi) []const u8 {
+        return self.vtable.getLayout(self.ctx);
+    }
+
+    pub fn getWorkspace(self: HostApi) u32 {
+        return self.vtable.getWorkspace(self.ctx);
+    }
 };
 
 /// Abstract interface implemented by scripting backends (e.g. `LuaJitEngine`).
@@ -249,6 +267,13 @@ pub const ScriptEngine = struct {
         callKeybind: *const fn (ptr: *anyopaque, ref: CallbackRef) ScriptError!void,
         callHook: *const fn (ptr: *anyopaque, ref: CallbackRef, window_id: ?u64) ScriptError!void,
         callEasing: *const fn (ptr: *anyopaque, ref: CallbackRef, t: f32) ScriptError!f32,
+        callFocusPolicy: *const fn (
+            ptr: *anyopaque,
+            ref: CallbackRef,
+            layout_name: []const u8,
+            workspace_id: u32,
+            win_info: FocusWindowInfo,
+        ) ScriptError!bool,
         callLayout: *const fn (
             ptr: *anyopaque,
             ref: CallbackRef,
@@ -299,6 +324,17 @@ pub const ScriptEngine = struct {
 
     pub fn callEasing(self: ScriptEngine, ref: CallbackRef, t: f32) ScriptError!f32 {
         return self.vtable.callEasing(self.ptr, ref, t);
+    }
+
+    /// Evaluates a Lua `focus_follows_mouse` predicate callback.
+    pub fn callFocusPolicy(
+        self: ScriptEngine,
+        ref: CallbackRef,
+        layout_name: []const u8,
+        workspace_id: u32,
+        win_info: FocusWindowInfo,
+    ) ScriptError!bool {
+        return self.vtable.callFocusPolicy(self.ptr, ref, layout_name, workspace_id, win_info);
     }
 
     /// Invokes a Lua layout function and fills `out` with the returned

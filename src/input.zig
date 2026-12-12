@@ -392,6 +392,7 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
         c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
         c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
         server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
+        server.last_hover_toplevel_id = null;
         return;
     }
 
@@ -399,7 +400,13 @@ fn processCursorMotion(server: *Server, time_msec: u32) void {
         c.wlr_seat_pointer_notify_enter(server.seat, hit.surface, hit.sx, hit.sy);
         c.wlr_seat_pointer_notify_motion(server.seat, time_msec, hit.sx, hit.sy);
         server.protocols.onPointerFocusChanged(hit.surface, hit.sx, hit.sy);
+
+        const exclusive_layer_focused = if (server.focused_layer) |ls| ls.wantsKeyboardOnMap() else false;
+        if (!exclusive_layer_focused) {
+            server.maybeFocusFollowMouse(hit.toplevel);
+        }
     } else {
+        server.last_hover_toplevel_id = null;
         c.wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "default");
         c.wlr_seat_pointer_clear_focus(server.seat);
         server.protocols.onPointerFocusChanged(null, 0, 0);

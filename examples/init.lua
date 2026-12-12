@@ -4,6 +4,11 @@
 -- Default tiling layout ("dwindle", "master", or a custom registered name)
 sand.layout = "dwindle"
 
+-- Focus follows mouse: boolean or function(ctx)
+sand.focus_follows_mouse = function(ctx)
+    return ctx.layout == "dwindle"
+end
+
 -- Visual style (used by the Phase 3 layout & Phase 4 GLES2 renderer)
 sand.style = {
     gaps_in = 6,

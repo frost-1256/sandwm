@@ -8,6 +8,7 @@ const engine_mod = @import("engine.zig");
 
 const Config = config_mod.Config;
 const CallbackRef = engine_mod.CallbackRef;
+pub const FocusWindowInfo = engine_mod.FocusWindowInfo;
 const HookEvent = engine_mod.HookEvent;
 const HostApi = engine_mod.HostApi;
 const ScriptEngine = engine_mod.ScriptEngine;
@@ -224,5 +225,29 @@ pub const ConfigRuntime = struct {
 
     pub fn evalEasing(self: *const ConfigRuntime, t: f32) f32 {
         return self.config.evalEasing(t);
+    }
+
+    /// Evaluates the configured `focus_follows_mouse` policy for a hovered window.
+    /// Any Lua error is logged by the script engine and safely resolves to `false`.
+    pub fn shouldFocusFollowMouse(
+        self: *ConfigRuntime,
+        layout_name: []const u8,
+        workspace_id: u32,
+        win_info: FocusWindowInfo,
+    ) bool {
+        return switch (self.config.focus_follows_mouse) {
+            .disabled => false,
+            .always => true,
+            .custom => |ref| blk: {
+                const eng = self.engine orelse break :blk false;
+                self.in_script_call += 1;
+                const result = eng.callFocusPolicy(ref, layout_name, workspace_id, win_info) catch false;
+                self.in_script_call -= 1;
+                if (self.in_script_call == 0 and self.reload_pending) {
+                    self.performReload();
+                }
+                break :blk result;
+            },
+        };
     }
 };

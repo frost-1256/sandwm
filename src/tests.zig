@@ -88,6 +88,8 @@ const MockHost = struct {
     swap_prev_calls: u32 = 0,
     swap_master_calls: u32 = 0,
     toggle_floating_calls: u32 = 0,
+    active_layout: []const u8 = "dwindle",
+    active_workspace: u32 = 1,
 
     fn hostApi(self: *MockHost) HostApi {
         return .{ .ctx = self, .vtable = &vtable };
@@ -122,6 +124,8 @@ const MockHost = struct {
         .swapPrev = onSwapPrev,
         .swapMaster = onSwapMaster,
         .toggleFloating = onToggleFloating,
+        .getLayout = onGetLayout,
+        .getWorkspace = onGetWorkspace,
     };
 
     fn onQuit(ctx: *anyopaque) void {
@@ -306,6 +310,16 @@ const MockHost = struct {
     fn onToggleFloating(ctx: *anyopaque) void {
         const self: *MockHost = @ptrCast(@alignCast(ctx));
         self.toggle_floating_calls += 1;
+    }
+
+    fn onGetLayout(ctx: *anyopaque) []const u8 {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        return self.active_layout;
+    }
+
+    fn onGetWorkspace(ctx: *anyopaque) u32 {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        return self.active_workspace;
     }
 };
 
@@ -2056,4 +2070,198 @@ test "17g. Lua toggle_fullscreen and window floating/fullscreen helpers" {
     rt.fireHook(.window_open, host.win_id);
     try std.testing.expect(host.win_floating);
     try std.testing.expect(host.win_fullscreen);
+}
+
+test "18a. focus_follows_mouse boolean/nil parsing and sand.setup support" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    const win = runtime_mod.FocusWindowInfo{
+        .app_id = "foot",
+        .title = "shell",
+        .floating = false,
+        .fullscreen = false,
+    };
+
+    // Default config disables focus-follows-mouse.
+    try std.testing.expectEqual(config_mod.FocusFollowsMouse.disabled, rt.config.focus_follows_mouse);
+    try std.testing.expect(!rt.shouldFocusFollowMouse("dwindle", 1, win));
+
+    try rt.loadString("sand.focus_follows_mouse = true", "ffm_true");
+    try std.testing.expectEqual(config_mod.FocusFollowsMouse.always, rt.config.focus_follows_mouse);
+    try std.testing.expect(rt.shouldFocusFollowMouse("dwindle", 1, win));
+    try std.testing.expect(rt.shouldFocusFollowMouse("master", 2, win));
+
+    try rt.loadString("sand.focus_follows_mouse = false", "ffm_false");
+    try std.testing.expectEqual(config_mod.FocusFollowsMouse.disabled, rt.config.focus_follows_mouse);
+    try std.testing.expect(!rt.shouldFocusFollowMouse("dwindle", 1, win));
+
+    try rt.loadString("sand.focus_follows_mouse = true\nsand.focus_follows_mouse = nil", "ffm_nil");
+    try std.testing.expectEqual(config_mod.FocusFollowsMouse.disabled, rt.config.focus_follows_mouse);
+    try std.testing.expect(!rt.shouldFocusFollowMouse("dwindle", 1, win));
+
+    try rt.loadString("sand.setup({ focus_follows_mouse = true })", "ffm_setup_true");
+    try std.testing.expectEqual(config_mod.FocusFollowsMouse.always, rt.config.focus_follows_mouse);
+    try std.testing.expect(rt.shouldFocusFollowMouse("master", 1, win));
+
+    try rt.loadString("sand.setup({ focus_follows_mouse = false })", "ffm_setup_false");
+    try std.testing.expectEqual(config_mod.FocusFollowsMouse.disabled, rt.config.focus_follows_mouse);
+    try std.testing.expect(!rt.shouldFocusFollowMouse("dwindle", 1, win));
+
+    // Invalid types are rejected and roll back cleanly.
+    try std.testing.expectError(error.ConfigLoadFailed, rt.loadString("sand.focus_follows_mouse = 'invalid'", "ffm_invalid"));
+    try std.testing.expectEqual(config_mod.FocusFollowsMouse.disabled, rt.config.focus_follows_mouse);
+}
+
+test "18b. focus_follows_mouse Lua function filters by layout" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\sand.focus_follows_mouse = function(ctx)
+        \\  return ctx.layout == "dwindle"
+        \\end
+    , "ffm_layout_fn");
+
+    const win = runtime_mod.FocusWindowInfo{
+        .app_id = "foot",
+        .title = "term",
+        .floating = false,
+        .fullscreen = false,
+    };
+
+    try std.testing.expect(rt.shouldFocusFollowMouse("dwindle", 1, win));
+    try std.testing.expect(!rt.shouldFocusFollowMouse("master", 1, win));
+    try std.testing.expect(!rt.shouldFocusFollowMouse("monocle", 1, win));
+}
+
+test "18c. focus_follows_mouse Lua function receives workspace and window metadata" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\sand.setup({
+        \\  focus_follows_mouse = function(ctx)
+        \\    if ctx.workspace == 9 then return false end
+        \\    if ctx.window.floating or ctx.window.fullscreen then return false end
+        \\    return ctx.window.app_id == "foot" and ctx.window.title == "editor"
+        \\  end,
+        \\})
+    , "ffm_ctx_fields");
+
+    const matching = runtime_mod.FocusWindowInfo{
+        .app_id = "foot",
+        .title = "editor",
+        .floating = false,
+        .fullscreen = false,
+    };
+    try std.testing.expect(rt.shouldFocusFollowMouse("master", 1, matching));
+    try std.testing.expect(!rt.shouldFocusFollowMouse("master", 9, matching));
+
+    const wrong_app = runtime_mod.FocusWindowInfo{
+        .app_id = "firefox",
+        .title = "editor",
+        .floating = false,
+        .fullscreen = false,
+    };
+    try std.testing.expect(!rt.shouldFocusFollowMouse("dwindle", 2, wrong_app));
+
+    const floating_win = runtime_mod.FocusWindowInfo{
+        .app_id = "foot",
+        .title = "editor",
+        .floating = true,
+        .fullscreen = false,
+    };
+    try std.testing.expect(!rt.shouldFocusFollowMouse("dwindle", 2, floating_win));
+
+    const fullscreen_win = runtime_mod.FocusWindowInfo{
+        .app_id = "foot",
+        .title = "editor",
+        .floating = false,
+        .fullscreen = true,
+    };
+    try std.testing.expect(!rt.shouldFocusFollowMouse("dwindle", 2, fullscreen_win));
+}
+
+test "18d. focus_follows_mouse Lua error logs and safely returns false" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\sand.focus_follows_mouse = function(ctx)
+        \\  error("policy exploded")
+        \\end
+    , "ffm_err");
+
+    const win = runtime_mod.FocusWindowInfo{
+        .app_id = "foot",
+        .title = "term",
+    };
+
+    try std.testing.expect(!rt.shouldFocusFollowMouse("dwindle", 1, win));
+    try std.testing.expect(host.last_error_log_len > 0);
+}
+
+test "18e. examples/init.lua focus_follows_mouse enables on dwindle and disables on master" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadFile("examples/init.lua");
+
+    const win = runtime_mod.FocusWindowInfo{
+        .app_id = "odango",
+        .title = "shell",
+        .floating = false,
+        .fullscreen = false,
+    };
+
+    try std.testing.expect(rt.shouldFocusFollowMouse("dwindle", 1, win));
+    try std.testing.expect(!rt.shouldFocusFollowMouse("master", 1, win));
+}
+
+test "18f. sand.get_layout() and sand.get_workspace() read live host state" {
+    var host = MockHost{
+        .active_layout = "master",
+        .active_workspace = 4,
+    };
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString("-- empty", "getters");
+
+    const layout_res = try rt.evalLua(std.testing.allocator, "return sand.get_layout()");
+    defer layout_res.deinit(std.testing.allocator);
+    switch (layout_res) {
+        .ok => |val| try std.testing.expectEqualStrings("master", val.string),
+        .err => |msg| std.debug.panic("unexpected eval error: {s}", .{msg}),
+    }
+
+    const ws_res = try rt.evalLua(std.testing.allocator, "return sand.get_workspace()");
+    defer ws_res.deinit(std.testing.allocator);
+    switch (ws_res) {
+        .ok => |val| try std.testing.expectApproxEqAbs(@as(f64, 4.0), val.number, 0.0001),
+        .err => |msg| std.debug.panic("unexpected eval error: {s}", .{msg}),
+    }
+
+    host.active_layout = "dwindle";
+    host.active_workspace = 7;
+
+    const layout_res2 = try rt.evalLua(std.testing.allocator, "return sand.get_layout()");
+    defer layout_res2.deinit(std.testing.allocator);
+    switch (layout_res2) {
+        .ok => |val| try std.testing.expectEqualStrings("dwindle", val.string),
+        .err => |msg| std.debug.panic("unexpected eval error: {s}", .{msg}),
+    }
+
+    const ws_res2 = try rt.evalLua(std.testing.allocator, "return sand.get_workspace()");
+    defer ws_res2.deinit(std.testing.allocator);
+    switch (ws_res2) {
+        .ok => |val| try std.testing.expectApproxEqAbs(@as(f64, 7.0), val.number, 0.0001),
+        .err => |msg| std.debug.panic("unexpected eval error: {s}", .{msg}),
+    }
 }

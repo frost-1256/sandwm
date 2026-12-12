@@ -16,6 +16,7 @@ const BuiltinEasing = config_mod.BuiltinEasing;
 const CallbackRef = engine_mod.CallbackRef;
 const EvalResult = engine_mod.EvalResult;
 const EvalValue = engine_mod.EvalValue;
+const FocusWindowInfo = engine_mod.FocusWindowInfo;
 const HookEvent = engine_mod.HookEvent;
 const HostApi = engine_mod.HostApi;
 const LoadResult = engine_mod.LoadResult;
@@ -99,6 +100,7 @@ pub const LuaJitEngine = struct {
         .callKeybind = vtCallKeybind,
         .callHook = vtCallHook,
         .callEasing = vtCallEasing,
+        .callFocusPolicy = vtCallFocusPolicy,
         .callLayout = vtCallLayout,
         .eval = vtEval,
     };
@@ -142,6 +144,17 @@ pub const LuaJitEngine = struct {
     fn vtCallEasing(ptr: *anyopaque, ref: CallbackRef, t: f32) ScriptError!f32 {
         const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
         return self.callEasing(ref, t);
+    }
+
+    fn vtCallFocusPolicy(
+        ptr: *anyopaque,
+        ref: CallbackRef,
+        layout_name: []const u8,
+        workspace_id: u32,
+        win_info: FocusWindowInfo,
+    ) ScriptError!bool {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.callFocusPolicy(ref, layout_name, workspace_id, win_info);
     }
 
     fn vtCallLayout(
@@ -299,6 +312,44 @@ pub const LuaJitEngine = struct {
             return error.InvalidReturnValue;
         }
         return @floatCast(res);
+    }
+
+    /// Calls a registered Lua `focus_follows_mouse` predicate:
+    ///
+    ///     function(ctx) return ctx.layout == "dwindle" end
+    ///
+    /// Any Lua error is logged via `host.log` and returns `ScriptExecutionFailed`
+    /// so the compositor never crashes and safely treats the decision as false.
+    pub fn callFocusPolicy(
+        self: *LuaJitEngine,
+        ref: CallbackRef,
+        layout_name: []const u8,
+        workspace_id: u32,
+        win_info: FocusWindowInfo,
+    ) ScriptError!bool {
+        const L = self.L;
+        const errfunc_idx = pushTracebackHandler(L);
+        lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, ref.id);
+        if (lua.lua_type(L, -1) != lua.LUA_TFUNCTION) {
+            luaPop(L, 2);
+            self.host.log(.err, "sandwm: focus_follows_mouse callback is not a function");
+            return error.ScriptExecutionFailed;
+        }
+
+        pushFocusContextTable(L, layout_name, workspace_id, win_info);
+
+        if (lua.lua_pcall(L, 1, 1, errfunc_idx) != 0) {
+            var buf: [512]u8 = undefined;
+            const msg = popLuaError(L, &buf);
+            luaPop(L, 1); // pop traceback handler
+            self.host.log(.err, msg);
+            return error.ScriptExecutionFailed;
+        }
+
+        const result = lua.lua_toboolean(L, -1) != 0;
+        lua.lua_remove(L, errfunc_idx);
+        luaPop(L, 1); // pop return value
+        return result;
     }
 
     /// Calls a registered Lua layout function:
@@ -470,6 +521,8 @@ pub const LuaJitEngine = struct {
         registerFn(L, "swap_master", luaSandSwapMaster);
         registerFn(L, "toggle_floating", luaSandToggleFloating);
         registerFn(L, "toggle_fullscreen", luaSandToggleFullscreen);
+        registerFn(L, "get_layout", luaSandGetLayout);
+        registerFn(L, "get_workspace", luaSandGetWorkspace);
 
         // Attach metatable for `sand.style = ...`, `sand.animations = ...`, `sand.layout = ...`.
         lua.lua_createtable(L, 0, 2);
@@ -646,6 +699,34 @@ fn pushLayoutOptionsTable(L: *lua.lua_State, opts: LayoutOptions) void {
     pushIntField(L, "master_count", @intCast(opts.master_count));
 }
 
+/// Pushes `{ layout, workspace, window = { app_id, title, floating, fullscreen } }`
+/// for the `sand.focus_follows_mouse` callback.
+fn pushFocusContextTable(
+    L: *lua.lua_State,
+    layout_name: []const u8,
+    workspace_id: u32,
+    win_info: FocusWindowInfo,
+) void {
+    lua.lua_createtable(L, 0, 3);
+
+    luaPushSlice(L, layout_name);
+    lua.lua_setfield(L, -2, "layout");
+
+    lua.lua_pushinteger(L, @intCast(workspace_id));
+    lua.lua_setfield(L, -2, "workspace");
+
+    lua.lua_createtable(L, 0, 4);
+    luaPushSlice(L, win_info.app_id);
+    lua.lua_setfield(L, -2, "app_id");
+    luaPushSlice(L, win_info.title);
+    lua.lua_setfield(L, -2, "title");
+    lua.lua_pushboolean(L, @intFromBool(win_info.floating));
+    lua.lua_setfield(L, -2, "floating");
+    lua.lua_pushboolean(L, @intFromBool(win_info.fullscreen));
+    lua.lua_setfield(L, -2, "fullscreen");
+    lua.lua_setfield(L, -2, "window");
+}
+
 fn readLayoutNumber(L: *lua.lua_State, table_idx: c_int, key: [:0]const u8) ?f64 {
     lua.lua_pushstring(L, key.ptr);
     lua.lua_rawget(L, table_idx);
@@ -743,6 +824,18 @@ fn luaSandIndex(L: ?*lua.lua_State) callconv(.c) c_int {
         }
         return 1;
     }
+    if (std.mem.eql(u8, key, "focus_follows_mouse")) {
+        if (engine.current_load_config) |cfg| {
+            switch (cfg.focus_follows_mouse) {
+                .disabled => lua.lua_pushboolean(state, 0),
+                .always => lua.lua_pushboolean(state, 1),
+                .custom => |ref| lua.lua_rawgeti(state, lua.LUA_REGISTRYINDEX, ref.id),
+            }
+        } else {
+            lua.lua_pushnil(state);
+        }
+        return 1;
+    }
 
     lua.lua_pushnil(state);
     return 1;
@@ -774,6 +867,11 @@ fn luaSandNewIndex(L: ?*lua.lua_State) callconv(.c) c_int {
     if (std.mem.eql(u8, key, "xwayland")) {
         const cfg = requireLoadConfig(state, engine);
         applyXwaylandConfig(state, cfg, 3);
+        return 0;
+    }
+    if (std.mem.eql(u8, key, "focus_follows_mouse")) {
+        const cfg = requireLoadConfig(state, engine);
+        applyFocusFollowsMouse(state, cfg, 3);
         return 0;
     }
 
@@ -858,6 +956,12 @@ fn luaSandSetup(L: ?*lua.lua_State) callconv(.c) c_int {
     }
     luaPop(state, 1);
 
+    lua.lua_getfield(state, 1, "focus_follows_mouse");
+    if (lua.lua_type(state, -1) != lua.LUA_TNIL) {
+        applyFocusFollowsMouse(state, cfg, lua.lua_gettop(state));
+    }
+    luaPop(state, 1);
+
     return 0;
 }
 
@@ -877,6 +981,35 @@ fn applyLayoutName(L: *lua.lua_State, cfg: *Config, idx: c_int) void {
     cfg.layout.setDefaultLayout(cfg.gpa, name) catch {
         _ = raiseLuaError(L, "out of memory setting layout", .{});
     };
+}
+
+/// Parses `sand.focus_follows_mouse = false | true | nil | function(ctx)`.
+fn applyFocusFollowsMouse(L: *lua.lua_State, cfg: *Config, idx: c_int) void {
+    switch (lua.lua_type(L, idx)) {
+        lua.LUA_TNIL => {
+            if (cfg.focus_follows_mouse == .custom) {
+                lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cfg.focus_follows_mouse.custom.id);
+            }
+            cfg.focus_follows_mouse = .disabled;
+        },
+        lua.LUA_TBOOLEAN => {
+            if (cfg.focus_follows_mouse == .custom) {
+                lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cfg.focus_follows_mouse.custom.id);
+            }
+            cfg.focus_follows_mouse = if (lua.lua_toboolean(L, idx) != 0) .always else .disabled;
+        },
+        lua.LUA_TFUNCTION => {
+            lua.lua_pushvalue(L, idx);
+            const ref_id = lua.luaL_ref(L, lua.LUA_REGISTRYINDEX);
+            if (cfg.focus_follows_mouse == .custom) {
+                lua.luaL_unref(L, lua.LUA_REGISTRYINDEX, cfg.focus_follows_mouse.custom.id);
+            }
+            cfg.focus_follows_mouse = .{ .custom = .{ .id = ref_id } };
+        },
+        else => {
+            _ = raiseLuaError(L, "sand.focus_follows_mouse must be a boolean, function, or nil", .{});
+        },
+    }
 }
 
 /// Parses `sand.xwayland = true` / `false` / `{ enabled, binary, display }`.
@@ -1520,6 +1653,20 @@ fn luaSandToggleFullscreen(L: ?*lua.lua_State) callconv(.c) c_int {
     const engine = getEngine(L.?);
     engine.host.toggleFullscreen();
     return 0;
+}
+
+fn luaSandGetLayout(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    luaPushSlice(state, engine.host.getLayout());
+    return 1;
+}
+
+fn luaSandGetWorkspace(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    lua.lua_pushinteger(state, @intCast(engine.host.getWorkspace()));
+    return 1;
 }
 
 fn luaSandSetenv(L: ?*lua.lua_State) callconv(.c) c_int {
