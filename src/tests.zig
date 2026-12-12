@@ -5,8 +5,12 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const config_mod = @import("config.zig");
 const engine_mod = @import("script/engine.zig");
+const layout_mod = @import("layout/engine.zig");
+const dwindle_mod = @import("layout/dwindle.zig");
+const master_mod = @import("layout/master.zig");
 const luajit_mod = @import("script/luajit.zig");
 const runtime_mod = @import("script/runtime.zig");
+const workspace_mod = @import("workspace.zig");
 
 const Color = config_mod.Color;
 const Config = config_mod.Config;
@@ -15,6 +19,21 @@ const ConfigRuntime = runtime_mod.ConfigRuntime;
 const HostApi = engine_mod.HostApi;
 const LogLevel = engine_mod.LogLevel;
 const LuaJitEngine = luajit_mod.LuaJitEngine;
+const Rect = layout_mod.Rect;
+const WindowInfo = layout_mod.WindowInfo;
+const LayoutOptions = layout_mod.Options;
+
+fn expectRect(actual: Rect, expected: Rect) !void {
+    try std.testing.expectEqual(expected.x, actual.x);
+    try std.testing.expectEqual(expected.y, actual.y);
+    try std.testing.expectEqual(expected.width, actual.width);
+    try std.testing.expectEqual(expected.height, actual.height);
+}
+
+fn expectRects(actual: []const Rect, expected: []const Rect) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (actual, expected) |a, e| try expectRect(a, e);
+}
 
 const MockHost = struct {
     quit_calls: u32 = 0,
@@ -33,6 +52,22 @@ const MockHost = struct {
     win_closed: bool = false,
     runtime: ?*ConfigRuntime = null,
 
+    set_layout_name: [64]u8 = undefined,
+    set_layout_name_len: usize = 0,
+    cycle_layout_calls: u32 = 0,
+    workspace_calls: [8]u32 = .{0} ** 8,
+    workspace_call_count: usize = 0,
+    move_to_workspace_calls: [8]u32 = .{0} ** 8,
+    move_to_workspace_call_count: usize = 0,
+    master_ratio_delta: f32 = 0.0,
+    master_ratio_calls: u32 = 0,
+    master_count_delta: i32 = 0,
+    master_count_calls: u32 = 0,
+    swap_next_calls: u32 = 0,
+    swap_prev_calls: u32 = 0,
+    swap_master_calls: u32 = 0,
+    toggle_floating_calls: u32 = 0,
+
     fn hostApi(self: *MockHost) HostApi {
         return .{ .ctx = self, .vtable = &vtable };
     }
@@ -50,6 +85,16 @@ const MockHost = struct {
         .closeWindow = onCloseWindow,
         .setWindowOpacity = onSetOpacity,
         .log = onLog,
+        .setLayout = onSetLayout,
+        .cycleLayout = onCycleLayout,
+        .switchWorkspace = onSwitchWorkspace,
+        .moveToWorkspace = onMoveToWorkspace,
+        .adjustMasterRatio = onAdjustMasterRatio,
+        .adjustMasterCount = onAdjustMasterCount,
+        .swapNext = onSwapNext,
+        .swapPrev = onSwapPrev,
+        .swapMaster = onSwapMaster,
+        .toggleFloating = onToggleFloating,
     };
 
     fn onQuit(ctx: *anyopaque) void {
@@ -119,6 +164,66 @@ const MockHost = struct {
             @memcpy(self.last_error_log[0..n], msg[0..n]);
             self.last_error_log_len = n;
         }
+    }
+
+    fn onSetLayout(ctx: *anyopaque, name: []const u8) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        const n = @min(self.set_layout_name.len, name.len);
+        @memcpy(self.set_layout_name[0..n], name[0..n]);
+        self.set_layout_name_len = n;
+    }
+
+    fn onCycleLayout(ctx: *anyopaque) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.cycle_layout_calls += 1;
+    }
+
+    fn onSwitchWorkspace(ctx: *anyopaque, workspace: u32) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (self.workspace_call_count < self.workspace_calls.len) {
+            self.workspace_calls[self.workspace_call_count] = workspace;
+            self.workspace_call_count += 1;
+        }
+    }
+
+    fn onMoveToWorkspace(ctx: *anyopaque, workspace: u32) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (self.move_to_workspace_call_count < self.move_to_workspace_calls.len) {
+            self.move_to_workspace_calls[self.move_to_workspace_call_count] = workspace;
+            self.move_to_workspace_call_count += 1;
+        }
+    }
+
+    fn onAdjustMasterRatio(ctx: *anyopaque, delta: f32) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.master_ratio_delta = delta;
+        self.master_ratio_calls += 1;
+    }
+
+    fn onAdjustMasterCount(ctx: *anyopaque, delta: i32) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.master_count_delta = delta;
+        self.master_count_calls += 1;
+    }
+
+    fn onSwapNext(ctx: *anyopaque) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.swap_next_calls += 1;
+    }
+
+    fn onSwapPrev(ctx: *anyopaque) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.swap_prev_calls += 1;
+    }
+
+    fn onSwapMaster(ctx: *anyopaque) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.swap_master_calls += 1;
+    }
+
+    fn onToggleFloating(ctx: *anyopaque) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.toggle_floating_calls += 1;
     }
 };
 
@@ -222,7 +327,9 @@ test "2. Load examples/init.lua with LuaJIT engine and verify hooks/keybinds/lay
     try std.testing.expectEqual(@as(i32, 12), rt.config.style.gaps_out);
     try std.testing.expectEqual(@as(u32, 220), rt.config.animations.duration_ms);
     try std.testing.expect(rt.config.layout.findCustom("centered_master") != null);
-    try std.testing.expectEqual(@as(usize, 6), rt.config.keybinds.items.len);
+    try std.testing.expect(rt.config.layout.findCustom("monocle") != null);
+    // Phase 3 adds layout/workspace bindings (1..9 workspace + move + layout actions).
+    try std.testing.expect(rt.config.keybinds.items.len >= 30);
 
     // Trigger window_open hook on mock "foot" window -> examples/init.lua sets opacity 0.95
     rt.fireHook(.window_open, host.win_id);
@@ -403,4 +510,405 @@ test "6. Re-entrant sand.reload() from inside a Lua keybind defers safely" {
     rt.callKeybind(rt.config.keybinds.items[0].action.script_callback);
     try std.testing.expectEqual(@as(u32, 1), host.reload_calls);
     try std.testing.expectEqual(@as(i32, 22), rt.config.style.gaps_in);
+}
+
+// ============================================================================
+// Phase 3: layout engine and workspaces
+// ============================================================================
+
+test "7a. Master layout: 1/2/3 windows, gaps, master_ratio and master_count" {
+    const area = Rect{ .x = 0, .y = 0, .width = 1000, .height = 600 };
+    var out: [4]Rect = undefined;
+
+    const opts = LayoutOptions{
+        .gaps_in = 0,
+        .gaps_out = 0,
+        .master_ratio = 0.6,
+        .master_count = 1,
+    };
+
+    try std.testing.expectEqual(@as(usize, 1), master_mod.compute(area, 1, opts, out[0..1]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 1000, .height = 600 });
+
+    try std.testing.expectEqual(@as(usize, 2), master_mod.compute(area, 2, opts, out[0..2]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 600, .height = 600 });
+    try expectRect(out[1], .{ .x = 600, .y = 0, .width = 400, .height = 600 });
+
+    try std.testing.expectEqual(@as(usize, 3), master_mod.compute(area, 3, opts, out[0..3]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 600, .height = 600 });
+    try expectRect(out[1], .{ .x = 600, .y = 0, .width = 400, .height = 300 });
+    try expectRect(out[2], .{ .x = 600, .y = 300, .width = 400, .height = 300 });
+
+    // gaps_out shrinks the outer area, gaps_in separates master and stack.
+    const gapped = LayoutOptions{
+        .gaps_in = 5,
+        .gaps_out = 10,
+        .master_ratio = 0.5,
+        .master_count = 1,
+    };
+    try std.testing.expectEqual(@as(usize, 2), master_mod.compute(area, 2, gapped, out[0..2]));
+    try expectRect(out[0], .{ .x = 10, .y = 10, .width = 490, .height = 580 });
+    try expectRect(out[1], .{ .x = 505, .y = 10, .width = 485, .height = 580 });
+
+    try std.testing.expectEqual(@as(usize, 3), master_mod.compute(area, 3, gapped, out[0..3]));
+    try expectRect(out[1], .{ .x = 505, .y = 10, .width = 485, .height = 287 });
+    try expectRect(out[2], .{ .x = 505, .y = 302, .width = 485, .height = 288 });
+
+    // More master slots than windows: equal columns, full height.
+    const two_masters = LayoutOptions{
+        .gaps_in = 0,
+        .gaps_out = 0,
+        .master_ratio = 0.6,
+        .master_count = 2,
+    };
+    _ = master_mod.compute(area, 2, two_masters, out[0..2]);
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 500, .height = 600 });
+    try expectRect(out[1], .{ .x = 500, .y = 0, .width = 500, .height = 600 });
+
+    _ = master_mod.compute(area, 3, two_masters, out[0..3]);
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 300, .height = 600 });
+    try expectRect(out[1], .{ .x = 300, .y = 0, .width = 300, .height = 600 });
+    try expectRect(out[2], .{ .x = 600, .y = 0, .width = 400, .height = 600 });
+
+    // Out-of-range ratio is clamped to 0.85 before computing.
+    const extreme = LayoutOptions{
+        .gaps_in = 0,
+        .gaps_out = 0,
+        .master_ratio = 0.99,
+        .master_count = 1,
+    };
+    _ = master_mod.compute(area, 2, extreme, out[0..2]);
+    try std.testing.expectEqual(@as(i32, 850), out[0].width);
+}
+
+test "7b. Dwindle layout: 1/2/3/4 windows, gaps and rounding" {
+    const area = Rect{ .x = 0, .y = 0, .width = 1000, .height = 600 };
+    var out: [4]Rect = undefined;
+
+    const opts = LayoutOptions{
+        .gaps_in = 0,
+        .gaps_out = 0,
+        .master_ratio = 0.55,
+        .master_count = 1,
+    };
+
+    try std.testing.expectEqual(@as(usize, 1), dwindle_mod.compute(area, 1, opts, out[0..1]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 1000, .height = 600 });
+
+    try std.testing.expectEqual(@as(usize, 2), dwindle_mod.compute(area, 2, opts, out[0..2]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 500, .height = 600 });
+    try expectRect(out[1], .{ .x = 500, .y = 0, .width = 500, .height = 600 });
+
+    try std.testing.expectEqual(@as(usize, 3), dwindle_mod.compute(area, 3, opts, out[0..3]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 500, .height = 600 });
+    try expectRect(out[1], .{ .x = 500, .y = 0, .width = 500, .height = 300 });
+    try expectRect(out[2], .{ .x = 500, .y = 300, .width = 500, .height = 300 });
+
+    try std.testing.expectEqual(@as(usize, 4), dwindle_mod.compute(area, 4, opts, out[0..4]));
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 500, .height = 600 });
+    try expectRect(out[1], .{ .x = 500, .y = 0, .width = 500, .height = 300 });
+    try expectRect(out[2], .{ .x = 500, .y = 300, .width = 250, .height = 300 });
+    try expectRect(out[3], .{ .x = 750, .y = 300, .width = 250, .height = 300 });
+
+    // gaps_out shrinks the root area, gaps_in separates both halves.
+    const gapped = LayoutOptions{
+        .gaps_in = 6,
+        .gaps_out = 10,
+        .master_ratio = 0.55,
+        .master_count = 1,
+    };
+    _ = dwindle_mod.compute(area, 2, gapped, out[0..2]);
+    try expectRect(out[0], .{ .x = 10, .y = 10, .width = 487, .height = 580 });
+    try expectRect(out[1], .{ .x = 503, .y = 10, .width = 487, .height = 580 });
+
+    // Odd widths leave the rounding remainder to the trailing window.
+    const odd_area = Rect{ .x = 0, .y = 0, .width = 999, .height = 600 };
+    _ = dwindle_mod.compute(odd_area, 2, opts, out[0..2]);
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 499, .height = 600 });
+    try expectRect(out[1], .{ .x = 499, .y = 0, .width = 500, .height = 600 });
+}
+
+test "7c. Lua custom layout receives area/windows/opts and returned rects are used" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\sand.register_layout("probe", function(area, windows, opts)
+        \\  local ok = windows[1].app_id == "foot"
+        \\    and windows[1].title == "term one"
+        \\    and windows[1].floating == false
+        \\    and windows[2].app_id == "kitty"
+        \\    and opts.gaps_in == 4
+        \\    and opts.gaps_out == 8
+        \\    and math.abs(opts.master_ratio - 0.55) < 0.001
+        \\    and opts.master_count == 1
+        \\  local rects = {}
+        \\  for i = 1, #windows do
+        \\    rects[i] = {
+        \\      x = area.x + area.width - (ok and 100 or 1),
+        \\      y = area.y,
+        \\      width = math.floor((ok and area.width or 1) / #windows),
+        \\      height = area.height,
+        \\    }
+        \\  end
+        \\  return rects
+        \\end)
+    , "custom_layout_probe");
+
+    const windows = [_]WindowInfo{
+        .{ .app_id = "foot", .title = "term one", .floating = false },
+        .{ .app_id = "kitty", .title = "term two", .floating = false },
+    };
+    const area = Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+    const opts = LayoutOptions{
+        .gaps_in = 4,
+        .gaps_out = 8,
+        .master_ratio = 0.55,
+        .master_count = 1,
+    };
+    var out: [2]Rect = undefined;
+
+    const written = layout_mod.compute(&rt.config, "probe", area, windows[0..], opts, out[0..]);
+    try std.testing.expectEqual(@as(usize, 2), written);
+    try expectRect(out[0], .{ .x = 700, .y = 0, .width = 400, .height = 600 });
+    try expectRect(out[1], .{ .x = 700, .y = 0, .width = 400, .height = 600 });
+    try std.testing.expectEqual(@as(usize, 0), host.last_error_log_len);
+}
+
+test "7d. Lua errors and malformed layout results fall back to dwindle safely" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\sand.register_layout("explode", function(area, windows)
+        \\  error("layout exploded")
+        \\end)
+        \\
+        \\sand.register_layout("wrong_count", function(area, windows)
+        \\  return { { x = area.x, y = area.y, width = area.width, height = area.height } }
+        \\end)
+        \\
+        \\sand.register_layout("wrong_type", function(area, windows)
+        \\  local rects = {}
+        \\  for i = 1, #windows do
+        \\    rects[i] = { x = "nope", y = 0, width = 10, height = 10 }
+        \\  end
+        \\  return rects
+        \\end)
+        \\
+        \\sand.register_layout("missing_fields", function(area, windows)
+        \\  local rects = {}
+        \\  for i = 1, #windows do
+        \\    rects[i] = { x = area.x, y = area.y }
+        \\  end
+        \\  return rects
+        \\end)
+    , "custom_layout_failures");
+
+    const windows = [_]WindowInfo{
+        .{ .app_id = "foot", .title = "a", .floating = false },
+        .{ .app_id = "foot", .title = "b", .floating = false },
+    };
+    const area = Rect{ .x = 0, .y = 0, .width = 1000, .height = 600 };
+    const opts = LayoutOptions{
+        .gaps_in = 5,
+        .gaps_out = 10,
+        .master_ratio = 0.55,
+        .master_count = 1,
+    };
+
+    var expected: [2]Rect = undefined;
+    _ = dwindle_mod.compute(area, 2, opts, expected[0..]);
+
+    const failing_layouts = [_][]const u8{
+        "explode",
+        "wrong_count",
+        "wrong_type",
+        "missing_fields",
+        "not_registered",
+    };
+
+    for (failing_layouts) |name| {
+        var out: [2]Rect = undefined;
+        const written = layout_mod.compute(&rt.config, name, area, windows[0..], opts, out[0..]);
+        try std.testing.expectEqual(@as(usize, 2), written);
+        try expectRects(out[0..], expected[0..]);
+    }
+
+    // The engine logged the Lua failure / invalid result instead of crashing.
+    try std.testing.expect(host.last_error_log_len > 0);
+}
+
+test "7e. Workspace manager keeps layout state independent and clamps ratio/count" {
+    var manager = try workspace_mod.Manager.init(std.testing.allocator, "dwindle");
+    defer manager.deinit();
+
+    try std.testing.expectEqual(@as(u32, 1), manager.active);
+    try std.testing.expectEqual(@as(usize, 9), manager.workspaces.len);
+
+    var id: u32 = 1;
+    while (id <= workspace_mod.MAX_WORKSPACES) : (id += 1) {
+        const ws = manager.get(id);
+        try std.testing.expectEqualStrings("dwindle", ws.layout_name);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.55), ws.master_ratio, 0.0001);
+        try std.testing.expectEqual(@as(u32, 1), ws.master_count);
+    }
+
+    // Layouts are per-workspace.
+    try manager.setLayout(2, "master");
+    try manager.setLayout(3, "centered_master");
+    try std.testing.expectEqualStrings("dwindle", manager.get(1).layout_name);
+    try std.testing.expectEqualStrings("master", manager.get(2).layout_name);
+    try std.testing.expectEqualStrings("centered_master", manager.get(3).layout_name);
+
+    // Ratios are clamped into [0.15, 0.85].
+    manager.setMasterRatio(2, 0.99);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), manager.get(2).master_ratio, 0.0001);
+    manager.setMasterRatio(2, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), manager.get(2).master_ratio, 0.0001);
+    manager.adjustMasterRatio(2, 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.20), manager.get(2).master_ratio, 0.0001);
+    manager.adjustMasterRatio(2, 10.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), manager.get(2).master_ratio, 0.0001);
+
+    // Master count never drops below 1 and is capped.
+    manager.adjustMasterCount(2, -5);
+    try std.testing.expectEqual(@as(u32, 1), manager.get(2).master_count);
+    manager.adjustMasterCount(2, 2);
+    try std.testing.expectEqual(@as(u32, 3), manager.get(2).master_count);
+    manager.setMasterCount(2, 100);
+    try std.testing.expectEqual(@as(u32, 16), manager.get(2).master_count);
+
+    // Tiling order helpers maintain uniqueness and ordering.
+    const ws = manager.get(1);
+    try ws.addWindow(std.testing.allocator, 10);
+    try ws.addWindow(std.testing.allocator, 20);
+    try ws.addWindow(std.testing.allocator, 30);
+    try ws.addWindow(std.testing.allocator, 20);
+    try std.testing.expectEqual(@as(usize, 3), ws.order.items.len);
+    try std.testing.expectEqual(@as(?usize, 1), ws.indexOf(20));
+
+    ws.swapPositions(0, 2);
+    try std.testing.expectEqualSlices(u64, &.{ 30, 20, 10 }, ws.order.items);
+
+    ws.moveToFront(10);
+    try std.testing.expectEqualSlices(u64, &.{ 10, 30, 20 }, ws.order.items);
+
+    ws.focus_id = 30;
+    ws.removeWindow(30);
+    try std.testing.expectEqualSlices(u64, &.{ 10, 20 }, ws.order.items);
+    try std.testing.expectEqual(@as(?u64, null), ws.focus_id);
+
+    // Active workspace switching clamps to 1..9.
+    try std.testing.expect(manager.setActive(5));
+    try std.testing.expectEqual(@as(u32, 5), manager.active);
+    try std.testing.expect(!manager.setActive(5));
+    try std.testing.expect(manager.setActive(99));
+    try std.testing.expectEqual(@as(u32, 9), manager.active);
+}
+
+test "8. Lua layout/workspace actions reach HostApi" {
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+
+    try rt.loadString(
+        \\sand.set_layout("master")
+        \\sand.cycle_layout()
+        \\sand.workspace(3)
+        \\sand.move_to_workspace(4)
+        \\sand.adjust_master_ratio(0.05)
+        \\sand.adjust_master_count(-1)
+        \\sand.swap_next()
+        \\sand.swap_prev()
+        \\sand.swap_master()
+        \\sand.toggle_floating()
+    , "phase3_actions");
+
+    try std.testing.expectEqualStrings("master", host.set_layout_name[0..host.set_layout_name_len]);
+    try std.testing.expectEqual(@as(u32, 1), host.cycle_layout_calls);
+    try std.testing.expectEqualSlices(u32, &.{3}, host.workspace_calls[0..host.workspace_call_count]);
+    try std.testing.expectEqualSlices(u32, &.{4}, host.move_to_workspace_calls[0..host.move_to_workspace_call_count]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), host.master_ratio_delta, 0.0001);
+    try std.testing.expectEqual(@as(u32, 1), host.master_ratio_calls);
+    try std.testing.expectEqual(@as(i32, -1), host.master_count_delta);
+    try std.testing.expectEqual(@as(u32, 1), host.master_count_calls);
+    try std.testing.expectEqual(@as(u32, 1), host.swap_next_calls);
+    try std.testing.expectEqual(@as(u32, 1), host.swap_prev_calls);
+    try std.testing.expectEqual(@as(u32, 1), host.swap_master_calls);
+    try std.testing.expectEqual(@as(u32, 1), host.toggle_floating_calls);
+
+    // Invalid workspace arguments are rejected by the Lua API (safe error, no crash).
+    try std.testing.expectError(
+        error.ConfigLoadFailed,
+        rt.loadString("sand.workspace(10)", "bad_workspace"),
+    );
+}
+
+test "9. Reload requested from inside a Lua layout is deferred until the layout call returns" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const dir_abs = try tmp_dir.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir_abs);
+    const file_path = try std.fs.path.join(std.testing.allocator, &.{ dir_abs, "init.lua" });
+    defer std.testing.allocator.free(file_path);
+
+    try tmp_dir.dir.writeFile(.{
+        .sub_path = "init.lua",
+        .data =
+        \\sand.style = { gaps_in = 5 }
+        \\sand.register_layout("reload_layout", function(area, windows)
+        \\  sand.reload()
+        \\  local rects = {}
+        \\  for i = 1, #windows do
+        \\    rects[i] = { x = area.x, y = area.y, width = area.width, height = area.height }
+        \\  end
+        \\  return rects
+        \\end)
+        ,
+    });
+
+    var host = MockHost{};
+    var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
+    defer rt.deinit();
+    host.runtime = &rt;
+
+    try rt.loadFile(file_path);
+    try std.testing.expectEqual(@as(i32, 5), rt.config.style.gaps_in);
+
+    // New config content, but not yet reloaded: the Lua layout below calls
+    // sand.reload() while its own Lua state is active.
+    try tmp_dir.dir.writeFile(.{
+        .sub_path = "init.lua",
+        .data =
+        \\sand.style = { gaps_in = 7 }
+        \\sand.register_layout("reload_layout", function(area, windows)
+        \\  sand.reload()
+        \\  local rects = {}
+        \\  for i = 1, #windows do
+        \\    rects[i] = { x = area.x, y = area.y, width = area.width, height = area.height }
+        \\  end
+        \\  return rects
+        \\end)
+        ,
+    });
+
+    const windows = [_]WindowInfo{.{ .app_id = "foot", .title = "t", .floating = false }};
+    const area = Rect{ .x = 0, .y = 0, .width = 800, .height = 600 };
+    const opts = LayoutOptions{ .gaps_in = 0, .gaps_out = 0, .master_ratio = 0.55, .master_count = 1 };
+    var out: [1]Rect = undefined;
+
+    // Mirror Server.arrange(): the layout evaluation is bracketed so a reload
+    // from inside the Lua callback cannot free the active Lua state.
+    rt.beginScriptCall();
+    const written = layout_mod.compute(&rt.config, "reload_layout", area, windows[0..], opts, out[0..]);
+    rt.endScriptCall();
+
+    try std.testing.expectEqual(@as(usize, 1), written);
+    try expectRect(out[0], .{ .x = 0, .y = 0, .width = 800, .height = 600 });
+    // The deferred reload ran after the layout call returned.
+    try std.testing.expectEqual(@as(i32, 7), rt.config.style.gaps_in);
 }

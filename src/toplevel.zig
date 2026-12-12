@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const c = @import("c.zig").c;
+const layout_types = @import("layout/types.zig");
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
 const log = server_mod.log;
@@ -15,6 +16,14 @@ pub const Toplevel = struct {
     scene_tree: *c.wlr_scene_tree,
     opacity: f32 = 1.0,
     mapped: bool = false,
+    /// Workspace this window belongs to (1..9).
+    workspace: u32 = 1,
+    /// Floating windows are excluded from tiling.
+    floating: bool = false,
+    /// Target rectangle produced by the layout engine. Phase 4 animates
+    /// towards this rect instead of jumping.
+    target_geo: layout_types.Rect = .{},
+    mapped_once: bool = false,
 
     map: c.wl_listener = undefined,
     unmap: c.wl_listener = undefined,
@@ -201,8 +210,38 @@ fn handleMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     });
     toplevel.mapped = true;
     toplevel.opacity = toplevel.server.runtime.config.style.opacity_active;
-    toplevel.server.runtime.fireHook(.window_open, toplevel.id);
-    toplevel.server.focusToplevel(toplevel);
+
+    const server = toplevel.server;
+    if (!toplevel.mapped_once) {
+        toplevel.workspace = server.workspaces.active;
+        toplevel.mapped_once = true;
+    }
+
+    c.wlr_scene_node_set_enabled(
+        &toplevel.scene_tree.node,
+        toplevel.workspace == server.workspaces.active,
+    );
+
+    var already_tracked = false;
+    for (server.mapped.items) |item| {
+        if (item == toplevel) {
+            already_tracked = true;
+            break;
+        }
+    }
+    if (!already_tracked) {
+        server.mapped.append(server.gpa, toplevel) catch |err| {
+            log(c.WLR_ERROR, "sandwm: failed to track mapped toplevel: {s}", .{@errorName(err)});
+        };
+    }
+
+    server.workspaces.get(toplevel.workspace).addWindow(server.gpa, toplevel.id) catch |err| {
+        log(c.WLR_ERROR, "sandwm: failed to add window to workspace: {s}", .{@errorName(err)});
+    };
+
+    server.runtime.fireHook(.window_open, toplevel.id);
+    server.arrange();
+    server.focusToplevel(toplevel);
 }
 
 fn handleUnmap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -213,14 +252,17 @@ fn handleUnmap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
         toplevel.server.runtime.fireHook(.window_close, toplevel.id);
     }
     toplevel.server.forgetToplevel(toplevel);
+    toplevel.server.arrange();
+    toplevel.server.ensureFocus();
 }
 
 fn handleCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     _ = data;
     const toplevel: *Toplevel = @fieldParentPtr("commit", listener.?);
     if (toplevel.xdg_surface.initial_commit) {
-        // Let the client choose its own size for now. Phase 3 replaces this
-        // with the master-stack / dwindle layout engine.
+        // The window is not mapped yet and therefore not part of the layout;
+        // let the client pick an initial size. arrange() runs on map and
+        // configures the tile geometry from then on.
         _ = c.wlr_xdg_toplevel_set_size(toplevel.xdg_toplevel, 0, 0);
     }
 }
@@ -247,6 +289,9 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
     server.forgetToplevel(toplevel);
     server.removeToplevelRecord(toplevel);
     server.gpa.destroy(toplevel);
+
+    server.arrange();
+    server.ensureFocus();
 }
 
 fn handleRequestMove(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {

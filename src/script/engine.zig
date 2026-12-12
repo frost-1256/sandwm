@@ -6,7 +6,11 @@
 
 const std = @import("std");
 const config_mod = @import("../config.zig");
+const layout_types = @import("../layout/types.zig");
 const Config = config_mod.Config;
+const Rect = layout_types.Rect;
+const WindowInfo = layout_types.WindowInfo;
+const LayoutOptions = layout_types.Options;
 
 /// Opaque handle referencing a callback function stored inside a ScriptEngine.
 pub const CallbackRef = struct {
@@ -64,6 +68,18 @@ pub const HostApi = struct {
         closeWindow: *const fn (ctx: *anyopaque, window_id: u64) void,
         setWindowOpacity: *const fn (ctx: *anyopaque, window_id: u64, alpha: f32) void,
         log: *const fn (ctx: *anyopaque, level: LogLevel, msg: []const u8) void,
+
+        // Layout / workspace actions (Phase 3).
+        setLayout: *const fn (ctx: *anyopaque, name: []const u8) void,
+        cycleLayout: *const fn (ctx: *anyopaque) void,
+        switchWorkspace: *const fn (ctx: *anyopaque, workspace: u32) void,
+        moveToWorkspace: *const fn (ctx: *anyopaque, workspace: u32) void,
+        adjustMasterRatio: *const fn (ctx: *anyopaque, delta: f32) void,
+        adjustMasterCount: *const fn (ctx: *anyopaque, delta: i32) void,
+        swapNext: *const fn (ctx: *anyopaque) void,
+        swapPrev: *const fn (ctx: *anyopaque) void,
+        swapMaster: *const fn (ctx: *anyopaque) void,
+        toggleFloating: *const fn (ctx: *anyopaque) void,
     };
 
     pub fn quit(self: HostApi) void {
@@ -113,6 +129,46 @@ pub const HostApi = struct {
     pub fn log(self: HostApi, level: LogLevel, msg: []const u8) void {
         self.vtable.log(self.ctx, level, msg);
     }
+
+    pub fn setLayout(self: HostApi, name: []const u8) void {
+        self.vtable.setLayout(self.ctx, name);
+    }
+
+    pub fn cycleLayout(self: HostApi) void {
+        self.vtable.cycleLayout(self.ctx);
+    }
+
+    pub fn switchWorkspace(self: HostApi, workspace: u32) void {
+        self.vtable.switchWorkspace(self.ctx, workspace);
+    }
+
+    pub fn moveToWorkspace(self: HostApi, workspace: u32) void {
+        self.vtable.moveToWorkspace(self.ctx, workspace);
+    }
+
+    pub fn adjustMasterRatio(self: HostApi, delta: f32) void {
+        self.vtable.adjustMasterRatio(self.ctx, delta);
+    }
+
+    pub fn adjustMasterCount(self: HostApi, delta: i32) void {
+        self.vtable.adjustMasterCount(self.ctx, delta);
+    }
+
+    pub fn swapNext(self: HostApi) void {
+        self.vtable.swapNext(self.ctx);
+    }
+
+    pub fn swapPrev(self: HostApi) void {
+        self.vtable.swapPrev(self.ctx);
+    }
+
+    pub fn swapMaster(self: HostApi) void {
+        self.vtable.swapMaster(self.ctx);
+    }
+
+    pub fn toggleFloating(self: HostApi) void {
+        self.vtable.toggleFloating(self.ctx);
+    }
 };
 
 /// Abstract interface implemented by scripting backends (e.g. `LuaJitEngine`).
@@ -138,6 +194,14 @@ pub const ScriptEngine = struct {
         callKeybind: *const fn (ptr: *anyopaque, ref: CallbackRef) ScriptError!void,
         callHook: *const fn (ptr: *anyopaque, ref: CallbackRef, window_id: ?u64) ScriptError!void,
         callEasing: *const fn (ptr: *anyopaque, ref: CallbackRef, t: f32) ScriptError!f32,
+        callLayout: *const fn (
+            ptr: *anyopaque,
+            ref: CallbackRef,
+            area: Rect,
+            windows: []const WindowInfo,
+            opts: LayoutOptions,
+            out: []Rect,
+        ) ScriptError!usize,
     };
 
     pub const Factory = *const fn (gpa: std.mem.Allocator, host: HostApi) anyerror!ScriptEngine;
@@ -175,5 +239,20 @@ pub const ScriptEngine = struct {
 
     pub fn callEasing(self: ScriptEngine, ref: CallbackRef, t: f32) ScriptError!f32 {
         return self.vtable.callEasing(self.ptr, ref, t);
+    }
+
+    /// Invokes a Lua layout function and fills `out` with the returned
+    /// rectangles. Returns the number of rectangles written; implementations
+    /// must validate the script result and return `InvalidReturnValue` rather
+    /// than trusting it.
+    pub fn callLayout(
+        self: ScriptEngine,
+        ref: CallbackRef,
+        area: Rect,
+        windows: []const WindowInfo,
+        opts: LayoutOptions,
+        out: []Rect,
+    ) ScriptError!usize {
+        return self.vtable.callLayout(self.ptr, ref, area, windows, opts, out);
     }
 };

@@ -21,6 +21,8 @@ pub const ConfigRuntime = struct {
     config_path: ?[]u8 = null,
     in_script_call: u32 = 0,
     reload_pending: bool = false,
+    apply_ctx: ?*anyopaque = null,
+    apply_fn: ?*const fn (ctx: *anyopaque) void = null,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -45,6 +47,18 @@ pub const ConfigRuntime = struct {
         const duped = try self.gpa.dupe(u8, path);
         if (self.config_path) |old| self.gpa.free(old);
         self.config_path = duped;
+    }
+
+    /// Registers a callback invoked after every successful configuration swap.
+    /// The compositor uses it to re-apply layout gaps and the default layout
+    /// immediately after a hot reload.
+    pub fn setApplyCallback(
+        self: *ConfigRuntime,
+        ctx: *anyopaque,
+        apply_fn: *const fn (ctx: *anyopaque) void,
+    ) void {
+        self.apply_ctx = ctx;
+        self.apply_fn = apply_fn;
     }
 
     /// Loads configuration from `path` into a fresh engine & config.
@@ -135,6 +149,10 @@ pub const ConfigRuntime = struct {
         old_config.deinit();
         if (old_engine) |eng| eng.deinit();
 
+        if (self.apply_fn) |apply| {
+            if (self.apply_ctx) |ctx| apply(ctx);
+        }
+
         self.fireHook(.config_reload, null);
     }
 
@@ -144,6 +162,22 @@ pub const ConfigRuntime = struct {
         eng.callKeybind(ref) catch {};
         self.in_script_call -= 1;
 
+        if (self.in_script_call == 0 and self.reload_pending) {
+            self.performReload();
+        }
+    }
+
+    /// Marks the beginning of any code that calls into the script engine
+    /// outside keybinds/hooks (e.g. custom layout evaluation). A reload
+    /// requested from inside that code is deferred until `endScriptCall` so
+    /// the Lua state and Config currently in use are never freed mid-call.
+    pub fn beginScriptCall(self: *ConfigRuntime) void {
+        self.in_script_call += 1;
+    }
+
+    pub fn endScriptCall(self: *ConfigRuntime) void {
+        if (self.in_script_call == 0) return;
+        self.in_script_call -= 1;
         if (self.in_script_call == 0 and self.reload_pending) {
             self.performReload();
         }

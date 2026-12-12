@@ -4,7 +4,7 @@
 -- Default tiling layout ("dwindle", "master", or a custom registered name)
 sand.layout = "dwindle"
 
--- Visual style (used by Phase 3 layout & Phase 4 GLES2 renderer)
+-- Visual style (used by the Phase 3 layout & Phase 4 GLES2 renderer)
 sand.style = {
     gaps_in = 6,
     gaps_out = 12,
@@ -38,7 +38,10 @@ sand.animations = {
     end,
 }
 
--- Keybindings (supports both "mod1+mod2" strings and {"mod1", "mod2"} tables)
+-- ============================================================================
+-- Keybindings
+-- ============================================================================
+
 sand.bind("alt", "Return", function()
     sand.spawn("foot")
 end)
@@ -63,7 +66,69 @@ sand.bind("alt", "Escape", function()
     sand.quit()
 end)
 
+-- Layout selection and cycling
+sand.bind("alt+shift", "d", function()
+    sand.set_layout("dwindle")
+end)
+
+sand.bind("alt+shift", "m", function()
+    sand.set_layout("master")
+end)
+
+sand.bind("alt+shift", "space", function()
+    sand.cycle_layout()
+end)
+
+-- Master-stack tuning
+sand.bind("alt", "minus", function()
+    sand.adjust_master_ratio(-0.05)
+end)
+
+sand.bind("alt", "equal", function()
+    sand.adjust_master_ratio(0.05)
+end)
+
+sand.bind("alt", "comma", function()
+    sand.adjust_master_count(-1)
+end)
+
+sand.bind("alt", "period", function()
+    sand.adjust_master_count(1)
+end)
+
+-- Reorder the tiling sequence
+sand.bind("alt+shift", "j", function()
+    sand.swap_next()
+end)
+
+sand.bind("alt+shift", "k", function()
+    sand.swap_prev()
+end)
+
+sand.bind("alt+shift", "h", function()
+    sand.swap_master()
+end)
+
+-- Floating toggle
+sand.bind("alt", "space", function()
+    sand.toggle_floating()
+end)
+
+-- Workspaces: alt+1..9 switches, alt+shift+1..9 moves the focused window
+for i = 1, 9 do
+    sand.bind("alt", tostring(i), function()
+        sand.workspace(i)
+    end)
+
+    sand.bind("alt+shift", tostring(i), function()
+        sand.move_to_workspace(i)
+    end)
+end
+
+-- ============================================================================
 -- Window lifecycle hooks
+-- ============================================================================
+
 sand.on("window_open", function(win)
     if win.app_id == "foot" or win.app_id == "Alacritty" then
         win:set_opacity(0.95)
@@ -74,20 +139,85 @@ sand.on("config_reload", function()
     -- Runs automatically after every successful hot reload
 end)
 
--- Example custom layout function (invoked by the Phase 3 layout engine)
-sand.register_layout("centered_master", function(area, windows)
-    local results = {}
+-- ============================================================================
+-- Lua custom layouts
+--
+-- A layout receives `area`, `windows` and `opts` and must return exactly
+-- #windows `{ x, y, width, height }` tables. Layouts run in a sandbox: errors
+-- or malformed results are logged and sandwm falls back to "dwindle".
+-- ============================================================================
+
+-- Centered master: masters sit in a centered column, remaining windows are
+-- stacked vertically on the right.
+sand.register_layout("centered_master", function(area, windows, opts)
+    local rects = {}
     local n = #windows
     if n == 0 then
-        return results
+        return rects
     end
-    -- Phase 3 maps returned { x, y, width, height } rects to each window
-    local master_w = math.floor(area.width * 0.6)
-    results[1] = {
-        x = area.x + math.floor((area.width - master_w) / 2),
-        y = area.y,
-        width = master_w,
-        height = area.height,
-    }
-    return results
+
+    local gap_in = opts.gaps_in or 0
+    local gap_out = opts.gaps_out or 0
+    local ratio = math.min(math.max(opts.master_ratio or 0.55, 0.15), 0.85)
+    local count = math.min(math.max(opts.master_count or 1, 1), n)
+
+    -- The engine hands us the whole output area; apply the outer gap here.
+    local x = area.x + gap_out
+    local y = area.y + gap_out
+    local w = math.max(area.width - gap_out * 2, 1)
+    local h = math.max(area.height - gap_out * 2, 1)
+
+    if count >= n then
+        local cell = math.floor((w - gap_in * (n - 1)) / n)
+        for i = 1, n do
+            rects[i] = {
+                x = x + (i - 1) * (cell + gap_in),
+                y = y,
+                width = cell,
+                height = h,
+            }
+        end
+        return rects
+    end
+
+    local master_w = math.floor((w - gap_in) * ratio)
+    local master_cell = math.floor((master_w - gap_in * (count - 1)) / count)
+    local master_x = x + math.floor((master_w - (master_cell * count + gap_in * (count - 1))) / 2)
+    for i = 1, count do
+        rects[i] = {
+            x = master_x + (i - 1) * (master_cell + gap_in),
+            y = y,
+            width = master_cell,
+            height = h,
+        }
+    end
+
+    local stack_x = x + master_w + gap_in
+    local stack_w = w - master_w - gap_in
+    local stack_n = n - count
+    local stack_h = math.floor((h - gap_in * (stack_n - 1)) / stack_n)
+    for i = 1, stack_n do
+        rects[count + i] = {
+            x = stack_x,
+            y = y + (i - 1) * (stack_h + gap_in),
+            width = stack_w,
+            height = stack_h,
+        }
+    end
+
+    return rects
+end)
+
+-- Monocle: every window fills the usable area (overlapping stack).
+sand.register_layout("monocle", function(area, windows, opts)
+    local rects = {}
+    local gap_out = opts.gaps_out or 0
+    local x = area.x + gap_out
+    local y = area.y + gap_out
+    local w = math.max(area.width - gap_out * 2, 1)
+    local h = math.max(area.height - gap_out * 2, 1)
+    for i = 1, #windows do
+        rects[i] = { x = x, y = y, width = w, height = h }
+    end
+    return rects
 end)

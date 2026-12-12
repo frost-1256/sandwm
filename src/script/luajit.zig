@@ -5,6 +5,8 @@
 const std = @import("std");
 const config_mod = @import("../config.zig");
 const engine_mod = @import("engine.zig");
+const layout_types = @import("../layout/types.zig");
+const workspace_mod = @import("../workspace.zig");
 
 const Config = config_mod.Config;
 const Color = config_mod.Color;
@@ -16,6 +18,9 @@ const HostApi = engine_mod.HostApi;
 const LoadResult = engine_mod.LoadResult;
 const ScriptEngine = engine_mod.ScriptEngine;
 const ScriptError = engine_mod.ScriptError;
+const Rect = layout_types.Rect;
+const WindowInfo = layout_types.WindowInfo;
+const LayoutOptions = layout_types.Options;
 
 const lua = @cImport({
     @cInclude("lua.h");
@@ -91,6 +96,7 @@ pub const LuaJitEngine = struct {
         .callKeybind = vtCallKeybind,
         .callHook = vtCallHook,
         .callEasing = vtCallEasing,
+        .callLayout = vtCallLayout,
     };
 
     fn vtDeinit(ptr: *anyopaque) void {
@@ -132,6 +138,18 @@ pub const LuaJitEngine = struct {
     fn vtCallEasing(ptr: *anyopaque, ref: CallbackRef, t: f32) ScriptError!f32 {
         const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
         return self.callEasing(ref, t);
+    }
+
+    fn vtCallLayout(
+        ptr: *anyopaque,
+        ref: CallbackRef,
+        area: Rect,
+        windows: []const WindowInfo,
+        opts: LayoutOptions,
+        out: []Rect,
+    ) ScriptError!usize {
+        const self: *LuaJitEngine = @ptrCast(@alignCast(ptr));
+        return self.callLayout(ref, area, windows, opts, out);
     }
 
     pub fn loadFile(
@@ -274,6 +292,75 @@ pub const LuaJitEngine = struct {
         return @floatCast(res);
     }
 
+    /// Calls a registered Lua layout function:
+    ///
+    ///     function(area, windows, opts) return rects end
+    ///
+    /// The result is validated defensively: any error, wrong type, wrong
+    /// element count or malformed rectangle returns an error so the layout
+    /// engine can fall back to a built-in layout instead of crashing.
+    pub fn callLayout(
+        self: *LuaJitEngine,
+        ref: CallbackRef,
+        area: Rect,
+        windows: []const WindowInfo,
+        opts: LayoutOptions,
+        out: []Rect,
+    ) ScriptError!usize {
+        const L = self.L;
+        if (windows.len == 0 or out.len < windows.len) return error.InvalidReturnValue;
+
+        const errfunc_idx = pushTracebackHandler(L);
+        lua.lua_rawgeti(L, lua.LUA_REGISTRYINDEX, ref.id);
+        if (lua.lua_type(L, -1) != lua.LUA_TFUNCTION) {
+            luaPop(L, 2);
+            self.host.log(.err, "sandwm: custom layout callback is not a function");
+            return error.ScriptExecutionFailed;
+        }
+
+        pushAreaTable(L, area);
+        pushWindowsTable(L, windows);
+        pushLayoutOptionsTable(L, opts);
+
+        if (lua.lua_pcall(L, 3, 1, errfunc_idx) != 0) {
+            var buf: [512]u8 = undefined;
+            const msg = popLuaError(L, &buf);
+            luaPop(L, 1); // traceback handler
+            self.host.log(.err, msg);
+            return error.ScriptExecutionFailed;
+        }
+
+        var valid = true;
+        if (lua.lua_type(L, -1) != lua.LUA_TTABLE) {
+            valid = false;
+        } else if (lua.lua_objlen(L, -1) != windows.len) {
+            valid = false;
+        } else {
+            const table_idx = lua.lua_gettop(L);
+            var i: usize = 0;
+            while (i < windows.len) : (i += 1) {
+                lua.lua_rawgeti(L, table_idx, @intCast(i + 1));
+                const maybe_rect = readLayoutRect(L, lua.lua_gettop(L));
+                luaPop(L, 1);
+                if (maybe_rect) |rect| {
+                    out[i] = rect;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+
+        lua.lua_remove(L, errfunc_idx);
+        luaPop(L, 1); // return value
+
+        if (!valid) {
+            self.host.log(.err, "sandwm: custom layout returned an invalid rectangle list");
+            return error.InvalidReturnValue;
+        }
+        return windows.len;
+    }
+
     fn prependPackagePath(self: *LuaJitEngine, dir: []const u8) void {
         const L = self.L;
         lua.lua_getfield(L, lua.LUA_GLOBALSINDEX, "package");
@@ -337,6 +424,18 @@ pub const LuaJitEngine = struct {
         registerFn(L, "focus_next", luaSandFocusNext);
         registerFn(L, "focus_prev", luaSandFocusPrev);
         registerFn(L, "close_focused", luaSandCloseFocused);
+
+        // Phase 3: layout & workspace actions.
+        registerFn(L, "set_layout", luaSandSetLayout);
+        registerFn(L, "cycle_layout", luaSandCycleLayout);
+        registerFn(L, "workspace", luaSandWorkspace);
+        registerFn(L, "move_to_workspace", luaSandMoveToWorkspace);
+        registerFn(L, "adjust_master_ratio", luaSandAdjustMasterRatio);
+        registerFn(L, "adjust_master_count", luaSandAdjustMasterCount);
+        registerFn(L, "swap_next", luaSandSwapNext);
+        registerFn(L, "swap_prev", luaSandSwapPrev);
+        registerFn(L, "swap_master", luaSandSwapMaster);
+        registerFn(L, "toggle_floating", luaSandToggleFloating);
 
         // Attach metatable for `sand.style = ...`, `sand.animations = ...`, `sand.layout = ...`.
         lua.lua_createtable(L, 0, 2);
@@ -425,6 +524,93 @@ fn popLuaError(L: *lua.lua_State, error_buf: []u8) []const u8 {
     const copied = copyErrorMsg(error_buf, raw);
     luaPop(L, 1);
     return copied;
+}
+
+fn pushIntField(L: *lua.lua_State, name: [:0]const u8, value: i32) void {
+    lua.lua_pushinteger(L, value);
+    lua.lua_setfield(L, -2, name.ptr);
+}
+
+fn pushNumberField(L: *lua.lua_State, name: [:0]const u8, value: f32) void {
+    lua.lua_pushnumber(L, @floatCast(value));
+    lua.lua_setfield(L, -2, name.ptr);
+}
+
+/// Pushes `{ x, y, width, height }` for the layout callback's `area` argument.
+fn pushAreaTable(L: *lua.lua_State, area: Rect) void {
+    lua.lua_createtable(L, 0, 4);
+    pushIntField(L, "x", area.x);
+    pushIntField(L, "y", area.y);
+    pushIntField(L, "width", area.width);
+    pushIntField(L, "height", area.height);
+}
+
+/// Pushes the `windows` argument: an array of `{ app_id, title, floating }`.
+fn pushWindowsTable(L: *lua.lua_State, windows: []const WindowInfo) void {
+    lua.lua_createtable(L, @intCast(windows.len), 0);
+    for (windows, 0..) |window, i| {
+        lua.lua_createtable(L, 0, 3);
+        luaPushSlice(L, window.app_id);
+        lua.lua_setfield(L, -2, "app_id");
+        luaPushSlice(L, window.title);
+        lua.lua_setfield(L, -2, "title");
+        lua.lua_pushboolean(L, @intFromBool(window.floating));
+        lua.lua_setfield(L, -2, "floating");
+        lua.lua_rawseti(L, -2, @intCast(i + 1));
+    }
+}
+
+/// Pushes the `opts` argument: `{ gaps_in, gaps_out, master_ratio, master_count }`.
+fn pushLayoutOptionsTable(L: *lua.lua_State, opts: LayoutOptions) void {
+    lua.lua_createtable(L, 0, 4);
+    pushIntField(L, "gaps_in", opts.gaps_in);
+    pushIntField(L, "gaps_out", opts.gaps_out);
+    pushNumberField(L, "master_ratio", opts.master_ratio);
+    pushIntField(L, "master_count", @intCast(opts.master_count));
+}
+
+fn readLayoutNumber(L: *lua.lua_State, table_idx: c_int, key: [:0]const u8) ?f64 {
+    lua.lua_pushstring(L, key.ptr);
+    lua.lua_rawget(L, table_idx);
+    defer luaPop(L, 1);
+
+    if (lua.lua_type(L, -1) != lua.LUA_TNUMBER) return null;
+    const value = lua.lua_tonumber(L, -1);
+    if (std.math.isNan(value) or std.math.isInf(value)) return null;
+    return value;
+}
+
+fn layoutNumberToI32(value: f64) ?i32 {
+    if (value < -2_000_000_000.0 or value > 2_000_000_000.0) return null;
+    return @intFromFloat(@round(value));
+}
+
+/// Validates one rect table returned from a custom layout.
+fn readLayoutRect(L: *lua.lua_State, table_idx: c_int) ?Rect {
+    if (lua.lua_type(L, table_idx) != lua.LUA_TTABLE) return null;
+
+    const x = layoutNumberToI32(readLayoutNumber(L, table_idx, "x") orelse return null) orelse return null;
+    const y = layoutNumberToI32(readLayoutNumber(L, table_idx, "y") orelse return null) orelse return null;
+    const width = layoutNumberToI32(readLayoutNumber(L, table_idx, "width") orelse return null) orelse return null;
+    const height = layoutNumberToI32(readLayoutNumber(L, table_idx, "height") orelse return null) orelse return null;
+    if (width < 0 or height < 0) return null;
+
+    return .{ .x = x, .y = y, .width = width, .height = height };
+}
+
+fn readIntegerArg(L: *lua.lua_State, idx: c_int) ?i64 {
+    if (lua.lua_type(L, idx) != lua.LUA_TNUMBER) return null;
+    const value = lua.lua_tonumber(L, idx);
+    if (std.math.isNan(value) or std.math.isInf(value)) return null;
+    if (value != @trunc(value)) return null;
+    if (value < -2_000_000_000.0 or value > 2_000_000_000.0) return null;
+    return @intFromFloat(value);
+}
+
+fn readWorkspaceArg(L: *lua.lua_State) ?u32 {
+    const raw = readIntegerArg(L, 1) orelse return null;
+    if (raw < 1 or raw > @as(i64, @intCast(workspace_mod.MAX_WORKSPACES))) return null;
+    return @intCast(raw);
 }
 
 fn luaTraceback(L: ?*lua.lua_State) callconv(.c) c_int {
@@ -1045,6 +1231,107 @@ fn luaSandFocusPrev(L: ?*lua.lua_State) callconv(.c) c_int {
 fn luaSandCloseFocused(L: ?*lua.lua_State) callconv(.c) c_int {
     const engine = getEngine(L.?);
     engine.host.closeFocused();
+    return 0;
+}
+
+// ============================================================================
+// Phase 3: Layout & Workspace Actions
+// ============================================================================
+
+fn luaSandSetLayout(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+
+    const name = luaToSlice(state, 1) orelse {
+        return raiseLuaError(state, "sand.set_layout expects a layout name string", .{});
+    };
+    if (name.len == 0) {
+        return raiseLuaError(state, "sand.set_layout name cannot be empty", .{});
+    }
+    engine.host.setLayout(name);
+    return 0;
+}
+
+fn luaSandCycleLayout(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.cycleLayout();
+    return 0;
+}
+
+fn luaSandWorkspace(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+
+    const workspace = readWorkspaceArg(state) orelse {
+        return raiseLuaError(state, "sand.workspace expects an integer between 1 and 9", .{});
+    };
+    engine.host.switchWorkspace(workspace);
+    return 0;
+}
+
+fn luaSandMoveToWorkspace(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+
+    const workspace = readWorkspaceArg(state) orelse {
+        return raiseLuaError(state, "sand.move_to_workspace expects an integer between 1 and 9", .{});
+    };
+    engine.host.moveToWorkspace(workspace);
+    return 0;
+}
+
+fn luaSandAdjustMasterRatio(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+
+    if (lua.lua_type(state, 1) != lua.LUA_TNUMBER) {
+        return raiseLuaError(state, "sand.adjust_master_ratio expects a number", .{});
+    }
+    const raw = lua.lua_tonumber(state, 1);
+    if (std.math.isNan(raw) or std.math.isInf(raw)) {
+        return raiseLuaError(state, "sand.adjust_master_ratio delta must be finite", .{});
+    }
+    engine.host.adjustMasterRatio(@floatCast(raw));
+    return 0;
+}
+
+fn luaSandAdjustMasterCount(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+
+    const raw = readIntegerArg(state, 1) orelse {
+        return raiseLuaError(state, "sand.adjust_master_count expects an integer", .{});
+    };
+    const delta: i32 = @intCast(std.math.clamp(
+        raw,
+        @as(i64, std.math.minInt(i32)),
+        @as(i64, std.math.maxInt(i32)),
+    ));
+    engine.host.adjustMasterCount(delta);
+    return 0;
+}
+
+fn luaSandSwapNext(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.swapNext();
+    return 0;
+}
+
+fn luaSandSwapPrev(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.swapPrev();
+    return 0;
+}
+
+fn luaSandSwapMaster(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.swapMaster();
+    return 0;
+}
+
+fn luaSandToggleFloating(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.toggleFloating();
     return 0;
 }
 

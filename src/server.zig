@@ -9,9 +9,11 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const config_mod = @import("config.zig");
 const engine_mod = @import("script/engine.zig");
+const layout_mod = @import("layout/engine.zig");
 const luajit_mod = @import("script/luajit.zig");
 const runtime_mod = @import("script/runtime.zig");
 const watcher_mod = @import("watcher.zig");
+const workspace_mod = @import("workspace.zig");
 const input = @import("input.zig");
 const output = @import("output.zig");
 const toplevel = @import("toplevel.zig");
@@ -67,6 +69,11 @@ pub const Server = struct {
     keyboards: std.ArrayListUnmanaged(*input.Keyboard) = .{},
     mapped: std.ArrayListUnmanaged(*toplevel.Toplevel) = .{},
     toplevels: std.ArrayListUnmanaged(*toplevel.Toplevel) = .{},
+
+    workspaces: workspace_mod.Manager = undefined,
+    applied_default_layout: ?[]u8 = null,
+    arranging: bool = false,
+    arrange_pending: bool = false,
 
     focused: ?*toplevel.Toplevel = null,
     cursor_mode: CursorMode = .passthrough,
@@ -199,6 +206,20 @@ pub const Server = struct {
             w.deinit();
             self.watcher = null;
         };
+
+        // Workspaces own their layout selection; seed each one from the
+        // active configuration after the initial config load.
+        self.workspaces = try workspace_mod.Manager.init(
+            gpa,
+            self.runtime.config.layout.default_layout,
+        );
+        errdefer self.workspaces.deinit();
+        self.applied_default_layout = try gpa.dupe(
+            u8,
+            self.runtime.config.layout.default_layout,
+        );
+        errdefer if (self.applied_default_layout) |name| gpa.free(name);
+        self.runtime.setApplyCallback(self, handleConfigApplied);
 
         const socket = c.wl_display_add_socket_auto(self.display);
         if (socket == null) return error.WaylandSocketCreateFailed;
@@ -346,6 +367,9 @@ pub const Server = struct {
 
         self.runtime.deinit();
 
+        self.workspaces.deinit();
+        if (self.applied_default_layout) |name| self.gpa.free(name);
+
         self.toplevels.deinit(self.gpa);
         self.mapped.deinit(self.gpa);
         self.outputs.deinit(self.gpa);
@@ -356,32 +380,25 @@ pub const Server = struct {
         self.gpa.destroy(self);
     }
 
-    /// Give keyboard focus to `toplevel`, raise it in the scene and remember it
-    /// as the most recently used window.
+    /// Give keyboard focus to `toplevel`, raise it in the scene graph and
+    /// remember it for workspace focus restoration.
     pub fn focusToplevel(self: *Server, maybe_toplevel: ?*toplevel.Toplevel) void {
         const t = maybe_toplevel orelse return;
-        if (self.focused == t) return;
+        if (!t.mapped) return;
+        if (t.workspace != self.workspaces.active) return;
 
-        if (self.seat.keyboard_state.focused_surface) |prev_surface| {
-            const prev = c.wlr_xdg_toplevel_try_from_wlr_surface(prev_surface);
-            if (prev != null) _ = c.wlr_xdg_toplevel_set_activated(prev, false);
+        if (self.focused == t) {
+            self.workspaces.get(t.workspace).focus_id = t.id;
+            return;
+        }
+
+        if (self.focused) |prev| {
+            _ = c.wlr_xdg_toplevel_set_activated(prev.xdg_toplevel, false);
         }
 
         c.wlr_scene_node_raise_to_top(&t.scene_tree.node);
-
-        // Keep the MRU order: the focused toplevel is always at the end.
-        for (self.mapped.items, 0..) |item, i| {
-            if (item == t) {
-                _ = self.mapped.orderedRemove(i);
-                break;
-            }
-        }
-        self.mapped.append(self.gpa, t) catch |err| {
-            log(c.WLR_ERROR, "sandwm: failed to track focused toplevel: {s}", .{@errorName(err)});
-            return;
-        };
-
         _ = c.wlr_xdg_toplevel_set_activated(t.xdg_toplevel, true);
+
         const keyboard = c.wlr_seat_get_keyboard(self.seat);
         if (keyboard != null) {
             const kb: *c.wlr_keyboard = @ptrCast(keyboard);
@@ -394,7 +411,42 @@ pub const Server = struct {
             );
         }
         self.focused = t;
+        self.workspaces.get(t.workspace).focus_id = t.id;
         self.runtime.fireHook(.window_focus, t.id);
+    }
+
+    /// Drop keyboard focus without touching workspace bookkeeping.
+    pub fn clearFocus(self: *Server) void {
+        if (self.focused) |t| {
+            _ = c.wlr_xdg_toplevel_set_activated(t.xdg_toplevel, false);
+        }
+        self.focused = null;
+        c.wlr_seat_keyboard_clear_focus(self.seat);
+    }
+
+    /// Restore focus inside the active workspace after a window or workspace
+    /// disappeared: last focused window first, then tiling order.
+    pub fn ensureFocus(self: *Server) void {
+        if (self.shutting_down) return;
+        if (self.focused != null) return;
+
+        const ws = self.workspaces.activeWorkspace();
+        if (ws.focus_id) |id| {
+            if (self.findToplevelById(id)) |t| {
+                if (t.mapped and t.workspace == ws.id) {
+                    self.focusToplevel(t);
+                    return;
+                }
+            }
+        }
+        for (ws.order.items) |id| {
+            if (self.findToplevelById(id)) |t| {
+                if (t.mapped and t.workspace == ws.id) {
+                    self.focusToplevel(t);
+                    return;
+                }
+            }
+        }
     }
 
     pub fn allocToplevelId(self: *Server) u64 {
@@ -419,7 +471,8 @@ pub const Server = struct {
         }
     }
 
-    /// Remove a toplevel from the MRU list and clear focus if it was focused.
+    /// Remove a toplevel from the mapped set and its workspace, and clear
+    /// focus if it was focused.
     pub fn forgetToplevel(self: *Server, t: *toplevel.Toplevel) void {
         for (self.mapped.items, 0..) |item, i| {
             if (item == t) {
@@ -427,45 +480,328 @@ pub const Server = struct {
                 break;
             }
         }
+        self.workspaces.get(t.workspace).removeWindow(t.id);
         if (self.focused == t) {
-            self.focused = null;
-            c.wlr_seat_keyboard_clear_focus(self.seat);
+            self.clearFocus();
         }
         if (self.grabbed == t) self.resetCursorMode();
     }
 
-    /// Cycle forward through mapped windows.
+    /// Cycle forward through the active workspace's tiling order.
     pub fn cycleFocus(self: *Server) void {
-        const count = self.mapped.items.len;
+        const ws = self.workspaces.activeWorkspace();
+        const count = ws.order.items.len;
         if (count == 0) return;
 
-        var next_index: usize = count - 1;
+        var next_index: usize = 0;
         if (self.focused) |focused| {
-            for (self.mapped.items, 0..) |item, i| {
-                if (item == focused) {
-                    next_index = (i + 1) % count;
-                    break;
-                }
-            }
+            if (ws.indexOf(focused.id)) |index| next_index = (index + 1) % count;
+        } else if (ws.focus_id) |id| {
+            if (ws.indexOf(id)) |index| next_index = (index + 1) % count;
         }
-        self.focusToplevel(self.mapped.items[next_index]);
+        if (self.findToplevelById(ws.order.items[next_index])) |target| {
+            self.focusToplevel(target);
+        }
     }
 
-    /// Cycle backward through mapped windows.
+    /// Cycle backward through the active workspace's tiling order.
     pub fn cycleFocusPrev(self: *Server) void {
-        const count = self.mapped.items.len;
+        const ws = self.workspaces.activeWorkspace();
+        const count = ws.order.items.len;
         if (count == 0) return;
 
         var prev_index: usize = 0;
         if (self.focused) |focused| {
-            for (self.mapped.items, 0..) |item, i| {
-                if (item == focused) {
-                    prev_index = (i + count - 1) % count;
+            if (ws.indexOf(focused.id)) |index| prev_index = (index + count - 1) % count;
+        } else if (ws.focus_id) |id| {
+            if (ws.indexOf(id)) |index| prev_index = (index + count - 1) % count;
+        }
+        if (self.findToplevelById(ws.order.items[prev_index])) |target| {
+            self.focusToplevel(target);
+        }
+    }
+
+    /// Bounding box of all outputs; the layout area shared by every workspace.
+    fn layoutArea(self: *Server) ?layout_mod.Rect {
+        if (self.outputs.items.len == 0) return null;
+        var box: c.wlr_box = undefined;
+        c.wlr_output_layout_get_box(self.output_layout, null, &box);
+        if (box.width <= 0 or box.height <= 0) return null;
+        return .{
+            .x = box.x,
+            .y = box.y,
+            .width = box.width,
+            .height = box.height,
+        };
+    }
+
+    /// Recompute tile geometry for the active workspace and apply it to every
+    /// tiled toplevel (floating windows keep their geometry).
+    pub fn arrange(self: *Server) void {
+        if (self.shutting_down) return;
+        if (self.arranging) {
+            // A custom layout (or a config reload it triggered) asked for a
+            // new arrangement while we are computing; run another pass once
+            // the current one finishes instead of recursing.
+            self.arrange_pending = true;
+            return;
+        }
+
+        self.arranging = true;
+        defer self.arranging = false;
+
+        var iterations: u8 = 0;
+        while (iterations < 8) : (iterations += 1) {
+            self.arrange_pending = false;
+            self.arrangeOnce();
+            if (!self.arrange_pending) break;
+        }
+    }
+
+    fn arrangeOnce(self: *Server) void {
+        const area = self.layoutArea() orelse return;
+        const ws = self.workspaces.activeWorkspace();
+
+        // Copy the layout name: a Lua layout callback is allowed to trigger
+        // actions (and thus layout changes) while we are computing.
+        const layout_name = self.gpa.dupe(u8, ws.layout_name) catch return;
+        defer self.gpa.free(layout_name);
+
+        var order = std.ArrayListUnmanaged(*toplevel.Toplevel){};
+        defer order.deinit(self.gpa);
+
+        for (ws.order.items) |window_id| {
+            const t = self.findToplevelById(window_id) orelse continue;
+            if (!t.mapped or t.floating) continue;
+            order.append(self.gpa, t) catch break;
+        }
+        if (order.items.len == 0) return;
+
+        const infos = self.gpa.alloc(layout_mod.WindowInfo, order.items.len) catch return;
+        defer self.gpa.free(infos);
+        for (order.items, 0..) |t, i| {
+            infos[i] = .{
+                .app_id = toplevelAppId(t),
+                .title = toplevelTitle(t),
+                .floating = false,
+            };
+        }
+
+        const rects = self.gpa.alloc(layout_mod.Rect, order.items.len) catch return;
+        defer self.gpa.free(rects);
+
+        const opts = layout_mod.Options{
+            .gaps_in = self.runtime.config.style.gaps_in,
+            .gaps_out = self.runtime.config.style.gaps_out,
+            .master_ratio = ws.master_ratio,
+            .master_count = ws.master_count,
+        };
+        const written = blk: {
+            // Custom layouts execute arbitrary Lua. Defer reloads requested
+            // from inside them until the layout call has returned, so the
+            // active Lua state/config cannot be freed underneath us.
+            self.runtime.beginScriptCall();
+            const result = layout_mod.compute(
+                &self.runtime.config,
+                layout_name,
+                area,
+                infos,
+                opts,
+                rects,
+            );
+            self.runtime.endScriptCall();
+            break :blk result;
+        };
+
+        log(c.WLR_INFO, "sandwm: arrange workspace={d} layout={s} windows={d} area={d}x{d}", .{
+            ws.id,
+            layout_name,
+            order.items.len,
+            area.width,
+            area.height,
+        });
+
+        for (order.items, 0..) |t, i| {
+            if (i >= written) break;
+            const rect = rects[i];
+            t.target_geo = rect;
+            log(c.WLR_DEBUG, "sandwm: tile window={d} -> {d},{d} {d}x{d}", .{
+                t.id,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+            });
+            c.wlr_scene_node_set_position(&t.scene_tree.node, rect.x, rect.y);
+            _ = c.wlr_xdg_toplevel_set_size(t.xdg_toplevel, rect.width, rect.height);
+        }
+    }
+
+    /// Switch the active workspace, hiding/showing toplevels and restoring
+    /// focus to the workspace's last focused window.
+    pub fn switchWorkspace(self: *Server, workspace: u32) void {
+        if (!self.workspaces.setActive(workspace)) return;
+        const target = self.workspaces.active;
+
+        for (self.toplevels.items) |t| {
+            const visible = t.mapped and t.workspace == target;
+            c.wlr_scene_node_set_enabled(&t.scene_tree.node, visible);
+        }
+
+        self.clearFocus();
+        self.arrange();
+        self.ensureFocus();
+        if (self.focused) |t| c.wlr_scene_node_raise_to_top(&t.scene_tree.node);
+    }
+
+    /// Move the focused window to another workspace.
+    pub fn moveFocusedToWorkspace(self: *Server, workspace: u32) void {
+        const target = std.math.clamp(workspace, 1, workspace_mod.MAX_WORKSPACES);
+        const t = self.focused orelse return;
+        if (t.workspace == target) return;
+
+        self.workspaces.get(t.workspace).removeWindow(t.id);
+        t.workspace = target;
+        self.workspaces.get(target).addWindow(self.gpa, t.id) catch |err| {
+            log(c.WLR_ERROR, "sandwm: failed to move window to workspace {d}: {s}", .{
+                target,
+                @errorName(err),
+            });
+            return;
+        };
+
+        if (target != self.workspaces.active) {
+            c.wlr_scene_node_set_enabled(&t.scene_tree.node, false);
+        }
+
+        self.clearFocus();
+        self.arrange();
+        self.ensureFocus();
+    }
+
+    pub fn setActiveLayout(self: *Server, name: []const u8) void {
+        const workspace = self.workspaces.activeWorkspace();
+        self.workspaces.setLayout(workspace.id, name) catch |err| {
+            log(c.WLR_ERROR, "sandwm: cannot set layout '{s}': {s}", .{ name, @errorName(err) });
+            return;
+        };
+        log(c.WLR_INFO, "sandwm: workspace {d} layout={s}", .{ workspace.id, name });
+        self.arrange();
+    }
+
+    /// Cycle dwindle -> master -> registered custom layouts -> dwindle.
+    pub fn cycleLayout(self: *Server) void {
+        const layout_config = &self.runtime.config.layout;
+        const current = self.workspaces.activeWorkspaceConst().layout_name;
+
+        var next: []const u8 = layout_mod.LAYOUT_DWINDLE;
+        if (std.mem.eql(u8, current, layout_mod.LAYOUT_DWINDLE)) {
+            next = layout_mod.LAYOUT_MASTER;
+        } else if (std.mem.eql(u8, current, layout_mod.LAYOUT_MASTER)) {
+            next = if (layout_config.custom_layouts.items.len > 0)
+                layout_config.custom_layouts.items[0].name
+            else
+                layout_mod.LAYOUT_DWINDLE;
+        } else {
+            var custom_index: ?usize = null;
+            for (layout_config.custom_layouts.items, 0..) |custom, i| {
+                if (std.mem.eql(u8, custom.name, current)) {
+                    custom_index = i;
                     break;
                 }
             }
+            if (custom_index) |index| {
+                next = if (index + 1 < layout_config.custom_layouts.items.len)
+                    layout_config.custom_layouts.items[index + 1].name
+                else
+                    layout_mod.LAYOUT_DWINDLE;
+            } else {
+                // Unknown/stale layout name: jump back to a built-in.
+                next = layout_mod.LAYOUT_MASTER;
+            }
         }
-        self.focusToplevel(self.mapped.items[prev_index]);
+        self.setActiveLayout(next);
+    }
+
+    pub fn adjustMasterRatio(self: *Server, delta: f32) void {
+        self.workspaces.adjustMasterRatio(self.workspaces.active, delta);
+        self.arrange();
+    }
+
+    pub fn adjustMasterCount(self: *Server, delta: i32) void {
+        self.workspaces.adjustMasterCount(self.workspaces.active, delta);
+        self.arrange();
+    }
+
+    pub fn swapNext(self: *Server) void {
+        const ws = self.workspaces.activeWorkspace();
+        const t = self.focused orelse return;
+        const index = ws.indexOf(t.id) orelse return;
+        if (index + 1 >= ws.order.items.len) return;
+        ws.swapPositions(index, index + 1);
+        self.arrange();
+    }
+
+    pub fn swapPrev(self: *Server) void {
+        const ws = self.workspaces.activeWorkspace();
+        const t = self.focused orelse return;
+        const index = ws.indexOf(t.id) orelse return;
+        if (index == 0) return;
+        ws.swapPositions(index, index - 1);
+        self.arrange();
+    }
+
+    pub fn swapMaster(self: *Server) void {
+        const ws = self.workspaces.activeWorkspace();
+        const t = self.focused orelse return;
+        ws.moveToFront(t.id);
+        self.arrange();
+    }
+
+    pub fn toggleFocusedFloating(self: *Server) void {
+        const t = self.focused orelse return;
+        t.floating = !t.floating;
+        if (t.floating) {
+            const geo = t.xdg_surface.geometry;
+            t.target_geo = .{
+                .x = t.scene_tree.node.x,
+                .y = t.scene_tree.node.y,
+                .width = if (geo.width > 0) geo.width else t.target_geo.width,
+                .height = if (geo.height > 0) geo.height else t.target_geo.height,
+            };
+        }
+        self.arrange();
+    }
+
+    /// Called by ConfigRuntime after every successful (re)load so style gap
+    /// changes and a new default layout take effect immediately.
+    pub fn applyReloadedConfig(self: *Server) void {
+        const default_layout = self.runtime.config.layout.default_layout;
+        const changed = if (self.applied_default_layout) |applied|
+            !std.mem.eql(u8, applied, default_layout)
+        else
+            true;
+
+        if (changed) {
+            if (self.gpa.dupe(u8, default_layout)) |duped| {
+                if (self.applied_default_layout) |old| self.gpa.free(old);
+                self.applied_default_layout = duped;
+
+                var workspace_id: u32 = 1;
+                while (workspace_id <= workspace_mod.MAX_WORKSPACES) : (workspace_id += 1) {
+                    self.workspaces.setLayout(workspace_id, default_layout) catch |err| {
+                        log(c.WLR_ERROR, "sandwm: failed to apply layout to workspace {d}: {s}", .{
+                            workspace_id,
+                            @errorName(err),
+                        });
+                    };
+                }
+            } else |err| {
+                log(c.WLR_ERROR, "sandwm: failed to update applied layout: {s}", .{@errorName(err)});
+            }
+        }
+
+        self.arrange();
     }
 
     /// Politely ask the focused client to close.
@@ -503,6 +839,16 @@ pub const Server = struct {
         .closeWindow = hostCloseWindow,
         .setWindowOpacity = hostSetWindowOpacity,
         .log = hostLog,
+        .setLayout = hostSetLayout,
+        .cycleLayout = hostCycleLayout,
+        .switchWorkspace = hostSwitchWorkspace,
+        .moveToWorkspace = hostMoveToWorkspace,
+        .adjustMasterRatio = hostAdjustMasterRatio,
+        .adjustMasterCount = hostAdjustMasterCount,
+        .swapNext = hostSwapNext,
+        .swapPrev = hostSwapPrev,
+        .swapMaster = hostSwapMaster,
+        .toggleFloating = hostToggleFloating,
     };
 
     pub fn beginInteractive(self: *Server, t: *toplevel.Toplevel, mode: CursorMode, edges: u32) void {
@@ -561,6 +907,21 @@ fn handleConfigFileChanged(ctx: *anyopaque) void {
     self.runtime.requestReload();
 }
 
+fn handleConfigApplied(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.applyReloadedConfig();
+}
+
+fn toplevelAppId(t: *toplevel.Toplevel) []const u8 {
+    if (t.xdg_toplevel.app_id == null) return "";
+    return std.mem.span(@as([*:0]const u8, @ptrCast(t.xdg_toplevel.app_id)));
+}
+
+fn toplevelTitle(t: *toplevel.Toplevel) []const u8 {
+    if (t.xdg_toplevel.title == null) return "";
+    return std.mem.span(@as([*:0]const u8, @ptrCast(t.xdg_toplevel.title)));
+}
+
 fn hostQuit(ctx: *anyopaque) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     c.wl_display_terminate(self.display);
@@ -599,15 +960,13 @@ fn hostCloseFocused(ctx: *anyopaque) void {
 fn hostGetWindowAppId(ctx: *anyopaque, window_id: u64) []const u8 {
     const self: *Server = @ptrCast(@alignCast(ctx));
     const t = self.findToplevelById(window_id) orelse return "";
-    if (t.xdg_toplevel.app_id == null) return "";
-    return std.mem.span(@as([*:0]const u8, @ptrCast(t.xdg_toplevel.app_id)));
+    return toplevelAppId(t);
 }
 
 fn hostGetWindowTitle(ctx: *anyopaque, window_id: u64) []const u8 {
     const self: *Server = @ptrCast(@alignCast(ctx));
     const t = self.findToplevelById(window_id) orelse return "";
-    if (t.xdg_toplevel.title == null) return "";
-    return std.mem.span(@as([*:0]const u8, @ptrCast(t.xdg_toplevel.title)));
+    return toplevelTitle(t);
 }
 
 fn hostCloseWindow(ctx: *anyopaque, window_id: u64) void {
@@ -620,6 +979,56 @@ fn hostSetWindowOpacity(ctx: *anyopaque, window_id: u64, alpha: f32) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     const t = self.findToplevelById(window_id) orelse return;
     t.opacity = std.math.clamp(alpha, 0.0, 1.0);
+}
+
+fn hostSetLayout(ctx: *anyopaque, name: []const u8) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.setActiveLayout(name);
+}
+
+fn hostCycleLayout(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.cycleLayout();
+}
+
+fn hostSwitchWorkspace(ctx: *anyopaque, workspace: u32) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.switchWorkspace(workspace);
+}
+
+fn hostMoveToWorkspace(ctx: *anyopaque, workspace: u32) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.moveFocusedToWorkspace(workspace);
+}
+
+fn hostAdjustMasterRatio(ctx: *anyopaque, delta: f32) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.adjustMasterRatio(delta);
+}
+
+fn hostAdjustMasterCount(ctx: *anyopaque, delta: i32) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.adjustMasterCount(delta);
+}
+
+fn hostSwapNext(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.swapNext();
+}
+
+fn hostSwapPrev(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.swapPrev();
+}
+
+fn hostSwapMaster(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.swapMaster();
+}
+
+fn hostToggleFloating(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.toggleFocusedFloating();
 }
 
 fn hostLog(ctx: *anyopaque, level: LogLevel, msg: []const u8) void {

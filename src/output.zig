@@ -11,9 +11,12 @@ pub const Output = struct {
     server: *Server,
     wlr_output: *c.wlr_output,
     scene_output: *c.wlr_scene_output,
+    last_width: i32 = 0,
+    last_height: i32 = 0,
 
     frame: c.wl_listener = undefined,
     request_state: c.wl_listener = undefined,
+    commit: c.wl_listener = undefined,
     destroy: c.wl_listener = undefined,
 };
 
@@ -82,8 +85,13 @@ pub fn handleNewOutput(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c
     c.wl_signal_add(&wlr_output.events.frame, &output.frame);
     output.request_state.notify = handleRequestState;
     c.wl_signal_add(&wlr_output.events.request_state, &output.request_state);
+    output.commit.notify = handleCommit;
+    c.wl_signal_add(&wlr_output.events.commit, &output.commit);
     output.destroy.notify = handleDestroy;
     c.wl_signal_add(&wlr_output.events.destroy, &output.destroy);
+
+    output.last_width = wlr_output.width;
+    output.last_height = wlr_output.height;
 
     const name = std.mem.span(@as([*:0]const u8, @ptrCast(wlr_output.name)));
     log(c.WLR_INFO, "sandwm: new output {s} ({d}x{d})", .{
@@ -91,6 +99,9 @@ pub fn handleNewOutput(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c
         wlr_output.width,
         wlr_output.height,
     });
+
+    // New output area: recompute tiles for the active workspace.
+    server.arrange();
 }
 
 fn handleFrame(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
@@ -112,6 +123,22 @@ fn handleRequestState(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c)
     _ = c.wlr_output_commit_state(output.wlr_output, event.state);
 }
 
+/// Output commits carry mode/window-size changes (mode switches, headless
+/// resize, fractional scale). Re-layout only when the pixel size changed.
+fn handleCommit(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
+    _ = data;
+    const output: *Output = @fieldParentPtr("commit", listener.?);
+    if (output.server.shutting_down) return;
+
+    const width = output.wlr_output.width;
+    const height = output.wlr_output.height;
+    if (width == output.last_width and height == output.last_height) return;
+
+    output.last_width = width;
+    output.last_height = height;
+    if (width > 0 and height > 0) output.server.arrange();
+}
+
 fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     _ = data;
     const output: *Output = @fieldParentPtr("destroy", listener.?);
@@ -119,6 +146,7 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
 
     c.wl_list_remove(&output.frame.link);
     c.wl_list_remove(&output.request_state.link);
+    c.wl_list_remove(&output.commit.link);
     c.wl_list_remove(&output.destroy.link);
 
     for (server.outputs.items, 0..) |item, i| {
@@ -129,4 +157,5 @@ fn handleDestroy(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void
     }
 
     server.gpa.destroy(output);
+    server.arrange();
 }
