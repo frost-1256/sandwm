@@ -101,6 +101,7 @@ pub const CacheKey = struct {
     focused: bool = false,
     floating: bool = false,
     fullscreen: bool = false,
+    maximized: bool = false,
     title_hash: u64 = 0,
     config_gen: u64 = 0,
     valid: bool = false,
@@ -112,6 +113,7 @@ pub const CacheKey = struct {
             a.focused == b.focused and
             a.floating == b.floating and
             a.fullscreen == b.fullscreen and
+            a.maximized == b.maximized and
             a.title_hash == b.title_hash and
             a.config_gen == b.config_gen;
     }
@@ -121,6 +123,7 @@ pub const InsetsCacheKey = struct {
     focused: bool = false,
     floating: bool = false,
     fullscreen: bool = false,
+    maximized: bool = false,
     title_hash: u64 = 0,
     config_gen: u64 = 0,
     valid: bool = false,
@@ -130,6 +133,7 @@ pub const InsetsCacheKey = struct {
         return a.focused == b.focused and
             a.floating == b.floating and
             a.fullscreen == b.fullscreen and
+            a.maximized == b.maximized and
             a.title_hash == b.title_hash and
             a.config_gen == b.config_gen;
     }

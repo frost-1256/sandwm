@@ -27,6 +27,7 @@ pub const FocusWindowInfo = struct {
     title: []const u8 = "",
     floating: bool = false,
     fullscreen: bool = false,
+    maximized: bool = false,
 };
 
 pub const HookEvent = enum {
@@ -108,14 +109,18 @@ pub const HostApi = struct {
         isWindowFocused: *const fn (ctx: *anyopaque, window_id: u64) bool,
         isWindowFloating: *const fn (ctx: *anyopaque, window_id: u64) bool,
         isWindowFullscreen: *const fn (ctx: *anyopaque, window_id: u64) bool,
+        isWindowMaximized: *const fn (ctx: *anyopaque, window_id: u64) bool,
         getWindowWorkspace: *const fn (ctx: *anyopaque, window_id: u64) u32,
         closeWindow: *const fn (ctx: *anyopaque, window_id: u64) void,
         setWindowOpacity: *const fn (ctx: *anyopaque, window_id: u64, alpha: f32) void,
         setWindowFloating: *const fn (ctx: *anyopaque, window_id: u64, floating: bool) void,
         setWindowFullscreen: *const fn (ctx: *anyopaque, window_id: u64, fullscreen: bool) void,
+        setWindowMaximized: *const fn (ctx: *anyopaque, window_id: u64, maximized: bool) void,
         toggleWindowFloating: *const fn (ctx: *anyopaque, window_id: u64) void,
         toggleWindowFullscreen: *const fn (ctx: *anyopaque, window_id: u64) void,
+        toggleWindowMaximized: *const fn (ctx: *anyopaque, window_id: u64) void,
         toggleFullscreen: *const fn (ctx: *anyopaque) void,
+        toggleMaximized: *const fn (ctx: *anyopaque) void,
         log: *const fn (ctx: *anyopaque, level: LogLevel, msg: []const u8) void,
 
         // Layout / workspace actions (Phase 3).
@@ -193,6 +198,10 @@ pub const HostApi = struct {
         return self.vtable.isWindowFullscreen(self.ctx, window_id);
     }
 
+    pub fn isWindowMaximized(self: HostApi, window_id: u64) bool {
+        return self.vtable.isWindowMaximized(self.ctx, window_id);
+    }
+
     pub fn getWindowWorkspace(self: HostApi, window_id: u64) u32 {
         return self.vtable.getWindowWorkspace(self.ctx, window_id);
     }
@@ -213,6 +222,10 @@ pub const HostApi = struct {
         self.vtable.setWindowFullscreen(self.ctx, window_id, fullscreen);
     }
 
+    pub fn setWindowMaximized(self: HostApi, window_id: u64, maximized: bool) void {
+        self.vtable.setWindowMaximized(self.ctx, window_id, maximized);
+    }
+
     pub fn toggleWindowFloating(self: HostApi, window_id: u64) void {
         self.vtable.toggleWindowFloating(self.ctx, window_id);
     }
@@ -221,8 +234,16 @@ pub const HostApi = struct {
         self.vtable.toggleWindowFullscreen(self.ctx, window_id);
     }
 
+    pub fn toggleWindowMaximized(self: HostApi, window_id: u64) void {
+        self.vtable.toggleWindowMaximized(self.ctx, window_id);
+    }
+
     pub fn toggleFullscreen(self: HostApi) void {
         self.vtable.toggleFullscreen(self.ctx);
+    }
+
+    pub fn toggleMaximized(self: HostApi) void {
+        self.vtable.toggleMaximized(self.ctx);
     }
 
     pub fn log(self: HostApi, level: LogLevel, msg: []const u8) void {

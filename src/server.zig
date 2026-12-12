@@ -566,9 +566,10 @@ pub const Server = struct {
     }
 
     /// True when `t` should keep free geometry: either the whole workspace is
-    /// in the `floating` layout or the window was individually floated.
+    /// in the `floating` layout or the window was individually floated (and
+    /// is not currently maximized).
     pub fn windowKeepsFreeGeometry(self: *const Server, t: *const toplevel.Toplevel) bool {
-        return t.floating or self.isFreeFloatingLayout();
+        return !t.maximized and (t.floating or self.isFreeFloatingLayout());
     }
 
     /// Raise `t` to the top of the scene graph (GLES2 draw order) and move it
@@ -595,10 +596,10 @@ pub const Server = struct {
         if (!t.mapped) return;
         if (t.workspace != self.workspaces.active) return;
 
-        // In the floating layout (and for individually floating windows) every
-        // click must bring the window to the front, even when it already owns
-        // keyboard focus.
-        if (self.windowKeepsFreeGeometry(t)) self.raiseToplevel(t);
+        // In the floating layout (and for individually floating or maximized
+        // windows) every click must bring the window to the front, even when
+        // it already owns keyboard focus.
+        if (self.windowKeepsFreeGeometry(t) or t.maximized) self.raiseToplevel(t);
 
         // A launcher/bar may currently own keyboard focus. Re-enter the
         // toplevel even when it is already the logical focus.
@@ -687,6 +688,7 @@ pub const Server = struct {
             .title = toplevelTitle(t),
             .floating = t.floating,
             .fullscreen = t.fullscreen,
+            .maximized = t.maximized,
         };
         if (self.runtime.shouldFocusFollowMouse(ws.layout_name, ws.id, win_info)) {
             self.last_hover_toplevel_id = null;
@@ -970,7 +972,7 @@ pub const Server = struct {
 
         for (ws.order.items) |window_id| {
             const t = self.findToplevelById(window_id) orelse continue;
-            if (!t.mapped or t.fullscreen) continue;
+            if (!t.mapped or t.fullscreen or t.maximized) continue;
             if (!is_free_layout and t.floating) continue;
 
             if (!overflowed and order_len < order_stack.len) {
@@ -1133,6 +1135,16 @@ pub const Server = struct {
             }
         }
 
+        // Maximized windows fill the output's usable area while keeping their
+        // decorations (titlebar and caption buttons).
+        for (ws.order.items) |window_id| {
+            const t = self.findToplevelById(window_id) orelse continue;
+            if (!t.mapped or t.fullscreen or !t.maximized) continue;
+            if (self.usableAreaForToplevel(t)) |rect| {
+                self.applyWindowRect(t, rect, true);
+            }
+        }
+
         // Fullscreen windows cover the complete output (not the usable area)
         // and stay above TOP layer surfaces in the GLES2 renderer.
         for (ws.order.items) |window_id| {
@@ -1156,7 +1168,7 @@ pub const Server = struct {
     /// Marks a newly mapped modal/fixed-size window as floating and centers it
     /// over its parent (or the active output).
     pub fn maybeAutoFloat(self: *Server, t: *toplevel.Toplevel) void {
-        if (t.floating or t.fullscreen) return;
+        if (t.floating or t.fullscreen or t.maximized) return;
         const cur = t.xdg_toplevel.current;
         if (!toplevel.shouldAutoFloat(
             t.xdg_toplevel.parent != null,
@@ -1173,7 +1185,7 @@ pub const Server = struct {
     }
 
     pub fn setToplevelFloating(self: *Server, t: *toplevel.Toplevel, floating: bool) void {
-        if (t.fullscreen) return;
+        if (t.fullscreen or t.maximized) return;
         if (t.floating == floating) return;
         t.floating = floating;
         if (floating) {
@@ -1242,6 +1254,61 @@ pub const Server = struct {
 
     pub fn setToplevelFullscreenById(self: *Server, id: u64, fullscreen: bool) void {
         if (self.findToplevelById(id)) |t| self.setToplevelFullscreen(t, fullscreen);
+    }
+
+    pub fn toggleMaximized(self: *Server, t: *toplevel.Toplevel) void {
+        self.setToplevelMaximized(t, !t.maximized);
+    }
+
+    pub fn toggleFocusedMaximized(self: *Server) void {
+        const t = self.focused orelse return;
+        self.toggleMaximized(t);
+    }
+
+    /// Enters or leaves maximized state, filling `usable_area` while keeping
+    /// decorations intact and restoring the original geometry on exit.
+    pub fn setToplevelMaximized(self: *Server, t: *toplevel.Toplevel, enable: bool) void {
+        if (t.fullscreen) {
+            _ = c.wlr_xdg_toplevel_set_maximized(t.xdg_toplevel, false);
+            if (t.xdg_surface.initialized) _ = c.wlr_xdg_surface_schedule_configure(t.xdg_surface);
+            return;
+        }
+        if (t.maximized == enable) {
+            _ = c.wlr_xdg_toplevel_set_maximized(t.xdg_toplevel, enable);
+            if (t.xdg_surface.initialized) _ = c.wlr_xdg_surface_schedule_configure(t.xdg_surface);
+            return;
+        }
+
+        if (enable) {
+            t.pre_max_floating = t.floating;
+            t.pre_max_geo = if (t.target_geo.width > 0 and t.target_geo.height > 0)
+                t.target_geo
+            else
+                t.floating_geo;
+            t.maximized = true;
+            t.decoration.invalidate();
+            self.raiseToplevel(t);
+        } else {
+            t.maximized = false;
+            t.floating = t.pre_max_floating;
+            t.decoration.invalidate();
+            if (t.pre_max_geo) |restore_geo| {
+                if (restore_geo.width > 0 and restore_geo.height > 0 and (t.floating or self.isFreeFloatingLayout())) {
+                    t.floating_geo = restore_geo;
+                    self.applyWindowRect(t, restore_geo, true);
+                }
+            }
+            t.pre_max_geo = null;
+        }
+
+        _ = c.wlr_xdg_toplevel_set_maximized(t.xdg_toplevel, enable);
+        self.arrange();
+        if (t.xdg_surface.initialized) _ = c.wlr_xdg_surface_schedule_configure(t.xdg_surface);
+        self.scheduleAllOutputFrames();
+    }
+
+    pub fn setToplevelMaximizedById(self: *Server, id: u64, enable: bool) void {
+        if (self.findToplevelById(id)) |t| self.setToplevelMaximized(t, enable);
     }
 
     /// Placement for a floating window: centered over its transient parent,
@@ -1354,6 +1421,7 @@ pub const Server = struct {
             self.focused == t,
             t.floating,
             t.fullscreen,
+            t.maximized,
         );
     }
 
@@ -1371,6 +1439,7 @@ pub const Server = struct {
                 self.focused == t,
                 t.floating,
                 t.fullscreen,
+                t.maximized,
                 cur.width,
                 cur.height,
             );
@@ -1587,7 +1656,7 @@ pub const Server = struct {
 
     pub fn toggleFocusedFloating(self: *Server) void {
         const t = self.focused orelse return;
-        if (t.fullscreen) return;
+        if (t.fullscreen or t.maximized) return;
         self.setToplevelFloating(t, !t.floating);
     }
 
@@ -1684,6 +1753,7 @@ pub const Server = struct {
         .collectWindows = ipcCollectWindows,
         .collectXwayland = ipcCollectXwayland,
         .toggleFullscreen = ipcToggleFullscreen,
+        .toggleMaximized = ipcToggleMaximized,
         .quit = ipcQuit,
     };
 
@@ -1703,14 +1773,18 @@ pub const Server = struct {
         .isWindowFocused = hostIsWindowFocused,
         .isWindowFloating = hostIsWindowFloating,
         .isWindowFullscreen = hostIsWindowFullscreen,
+        .isWindowMaximized = hostIsWindowMaximized,
         .getWindowWorkspace = hostGetWindowWorkspace,
         .closeWindow = hostCloseWindow,
         .setWindowOpacity = hostSetWindowOpacity,
         .setWindowFloating = hostSetWindowFloating,
         .setWindowFullscreen = hostSetWindowFullscreen,
+        .setWindowMaximized = hostSetWindowMaximized,
         .toggleWindowFloating = hostToggleWindowFloating,
         .toggleWindowFullscreen = hostToggleWindowFullscreen,
+        .toggleWindowMaximized = hostToggleWindowMaximized,
         .toggleFullscreen = hostToggleFullscreen,
+        .toggleMaximized = hostToggleMaximized,
         .log = hostLog,
         .setLayout = hostSetLayout,
         .cycleLayout = hostCycleLayout,
@@ -1727,6 +1801,7 @@ pub const Server = struct {
     };
 
     pub fn beginInteractive(self: *Server, t: *toplevel.Toplevel, mode: CursorMode, edges: u32) void {
+        if (t.fullscreen or t.maximized) return;
         self.grabbed = t;
         self.cursor_mode = mode;
 
@@ -1954,6 +2029,12 @@ fn hostIsWindowFullscreen(ctx: *anyopaque, window_id: u64) bool {
     return t.fullscreen;
 }
 
+fn hostIsWindowMaximized(ctx: *anyopaque, window_id: u64) bool {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return false;
+    return t.maximized;
+}
+
 fn hostGetWindowWorkspace(ctx: *anyopaque, window_id: u64) u32 {
     const self: *Server = @ptrCast(@alignCast(ctx));
     const t = self.findToplevelById(window_id) orelse return 0;
@@ -1993,10 +2074,15 @@ fn hostSetWindowFullscreen(ctx: *anyopaque, window_id: u64, fullscreen: bool) vo
     self.setToplevelFullscreenById(window_id, fullscreen);
 }
 
+fn hostSetWindowMaximized(ctx: *anyopaque, window_id: u64, maximized: bool) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.setToplevelMaximizedById(window_id, maximized);
+}
+
 fn hostToggleWindowFloating(ctx: *anyopaque, window_id: u64) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     const t = self.findToplevelById(window_id) orelse return;
-    if (t.fullscreen) return;
+    if (t.fullscreen or t.maximized) return;
     self.setToplevelFloating(t, !t.floating);
 }
 
@@ -2006,9 +2092,20 @@ fn hostToggleWindowFullscreen(ctx: *anyopaque, window_id: u64) void {
     self.setToplevelFullscreen(t, !t.fullscreen);
 }
 
+fn hostToggleWindowMaximized(ctx: *anyopaque, window_id: u64) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    const t = self.findToplevelById(window_id) orelse return;
+    self.toggleMaximized(t);
+}
+
 fn hostToggleFullscreen(ctx: *anyopaque) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     self.toggleFocusedFullscreen();
+}
+
+fn hostToggleMaximized(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.toggleFocusedMaximized();
 }
 
 fn hostSetLayout(ctx: *anyopaque, name: []const u8) void {
@@ -2142,6 +2239,7 @@ fn ipcCollectWindows(
             .title = toplevelTitle(t),
             .workspace = t.workspace,
             .floating = t.floating,
+            .maximized = t.maximized,
             .focused = self.focused == t,
         });
     }
@@ -2166,6 +2264,11 @@ fn ipcCollectXwayland(ctx: *anyopaque) ipc_mod.XwaylandInfo {
 fn ipcToggleFullscreen(ctx: *anyopaque) void {
     const self: *Server = @ptrCast(@alignCast(ctx));
     self.toggleFocusedFullscreen();
+}
+
+fn ipcToggleMaximized(ctx: *anyopaque) void {
+    const self: *Server = @ptrCast(@alignCast(ctx));
+    self.toggleFocusedMaximized();
 }
 
 fn hostLog(ctx: *anyopaque, level: LogLevel, msg: []const u8) void {

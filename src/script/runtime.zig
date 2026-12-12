@@ -291,6 +291,7 @@ pub const ConfigRuntime = struct {
         focused: bool,
         floating: bool,
         fullscreen: bool,
+        maximized: bool,
     ) Insets {
         if (!self.config.decoration.enabled or fullscreen) {
             state.insets = .{};
@@ -298,6 +299,7 @@ pub const ConfigRuntime = struct {
                 .focused = focused,
                 .floating = floating,
                 .fullscreen = fullscreen,
+                .maximized = maximized,
                 .title_hash = decoration_mod.hashTitle(title),
                 .config_gen = self.config_gen,
                 .valid = true,
@@ -309,6 +311,7 @@ pub const ConfigRuntime = struct {
             .focused = focused,
             .floating = floating,
             .fullscreen = fullscreen,
+            .maximized = maximized,
             .title_hash = decoration_mod.hashTitle(title),
             .config_gen = self.config_gen,
             .valid = true,
@@ -340,6 +343,7 @@ pub const ConfigRuntime = struct {
         focused: bool,
         floating: bool,
         fullscreen: bool,
+        maximized: bool,
         outer_w: i32,
         outer_h: i32,
     ) void {
@@ -351,6 +355,7 @@ pub const ConfigRuntime = struct {
                 .focused = focused,
                 .floating = floating,
                 .fullscreen = fullscreen,
+                .maximized = maximized,
                 .title_hash = title_hash,
                 .config_gen = self.config_gen,
                 .valid = true,
@@ -361,6 +366,7 @@ pub const ConfigRuntime = struct {
                 .focused = focused,
                 .floating = floating,
                 .fullscreen = fullscreen,
+                .maximized = maximized,
                 .title_hash = title_hash,
                 .config_gen = self.config_gen,
                 .valid = true,
@@ -374,6 +380,7 @@ pub const ConfigRuntime = struct {
             .focused = focused,
             .floating = floating,
             .fullscreen = fullscreen,
+            .maximized = maximized,
             .title_hash = title_hash,
             .config_gen = self.config_gen,
             .valid = true,
@@ -388,6 +395,7 @@ pub const ConfigRuntime = struct {
             focused,
             floating,
             fullscreen,
+            maximized,
         );
         state.clearCmdsAndHits(gpa, self.engine, gen_before);
         state.hits_config_gen = gen_before;

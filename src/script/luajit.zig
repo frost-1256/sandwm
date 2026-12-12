@@ -711,6 +711,7 @@ pub const LuaJitEngine = struct {
         registerFn(L, "swap_master", luaSandSwapMaster);
         registerFn(L, "toggle_floating", luaSandToggleFloating);
         registerFn(L, "toggle_fullscreen", luaSandToggleFullscreen);
+        registerFn(L, "toggle_maximized", luaSandToggleMaximized);
         registerFn(L, "get_layout", luaSandGetLayout);
         registerFn(L, "get_workspace", luaSandGetWorkspace);
 
@@ -889,7 +890,7 @@ fn pushLayoutOptionsTable(L: *lua.lua_State, opts: LayoutOptions) void {
     pushIntField(L, "master_count", @intCast(opts.master_count));
 }
 
-/// Pushes `{ layout, workspace, window = { app_id, title, floating, fullscreen } }`
+/// Pushes `{ layout, workspace, window = { app_id, title, floating, fullscreen, maximized } }`
 /// for the `sand.focus_follows_mouse` callback.
 fn pushFocusContextTable(
     L: *lua.lua_State,
@@ -905,7 +906,7 @@ fn pushFocusContextTable(
     lua.lua_pushinteger(L, @intCast(workspace_id));
     lua.lua_setfield(L, -2, "workspace");
 
-    lua.lua_createtable(L, 0, 4);
+    lua.lua_createtable(L, 0, 5);
     luaPushSlice(L, win_info.app_id);
     lua.lua_setfield(L, -2, "app_id");
     luaPushSlice(L, win_info.title);
@@ -914,6 +915,8 @@ fn pushFocusContextTable(
     lua.lua_setfield(L, -2, "floating");
     lua.lua_pushboolean(L, @intFromBool(win_info.fullscreen));
     lua.lua_setfield(L, -2, "fullscreen");
+    lua.lua_pushboolean(L, @intFromBool(win_info.maximized));
+    lua.lua_setfield(L, -2, "maximized");
     lua.lua_setfield(L, -2, "window");
 }
 
@@ -1975,6 +1978,12 @@ fn luaSandToggleFullscreen(L: ?*lua.lua_State) callconv(.c) c_int {
     return 0;
 }
 
+fn luaSandToggleMaximized(L: ?*lua.lua_State) callconv(.c) c_int {
+    const engine = getEngine(L.?);
+    engine.host.toggleMaximized();
+    return 0;
+}
+
 fn luaSandGetLayout(L: ?*lua.lua_State) callconv(.c) c_int {
     const state = L.?;
     const engine = getEngine(state);
@@ -2110,6 +2119,10 @@ fn luaWindowIndex(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushboolean(state, @intFromBool(engine.host.isWindowFullscreen(ud.id)));
         return 1;
     }
+    if (std.mem.eql(u8, key, "maximized")) {
+        lua.lua_pushboolean(state, @intFromBool(engine.host.isWindowMaximized(ud.id)));
+        return 1;
+    }
     if (std.mem.eql(u8, key, "workspace")) {
         lua.lua_pushinteger(state, @intCast(engine.host.getWindowWorkspace(ud.id)));
         return 1;
@@ -2134,12 +2147,20 @@ fn luaWindowIndex(L: ?*lua.lua_State) callconv(.c) c_int {
         lua.lua_pushcclosure(state, luaWindowSetFullscreen, 0);
         return 1;
     }
+    if (std.mem.eql(u8, key, "set_maximized")) {
+        lua.lua_pushcclosure(state, luaWindowSetMaximized, 0);
+        return 1;
+    }
     if (std.mem.eql(u8, key, "toggle_floating")) {
         lua.lua_pushcclosure(state, luaWindowToggleFloating, 0);
         return 1;
     }
     if (std.mem.eql(u8, key, "toggle_fullscreen")) {
         lua.lua_pushcclosure(state, luaWindowToggleFullscreen, 0);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "toggle_maximized")) {
+        lua.lua_pushcclosure(state, luaWindowToggleMaximized, 0);
         return 1;
     }
 
@@ -2193,6 +2214,17 @@ fn luaWindowSetFullscreen(L: ?*lua.lua_State) callconv(.c) c_int {
     return 0;
 }
 
+fn luaWindowSetMaximized(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    if (lua.lua_type(state, 2) != lua.LUA_TBOOLEAN) {
+        return raiseLuaError(state, "win:set_maximized expects a boolean", .{});
+    }
+    engine.host.setWindowMaximized(ud.id, lua.lua_toboolean(state, 2) != 0);
+    return 0;
+}
+
 fn luaWindowToggleFloating(L: ?*lua.lua_State) callconv(.c) c_int {
     const state = L.?;
     const engine = getEngine(state);
@@ -2206,6 +2238,14 @@ fn luaWindowToggleFullscreen(L: ?*lua.lua_State) callconv(.c) c_int {
     const engine = getEngine(state);
     const ud = checkWindowUserdata(state, 1);
     engine.host.toggleWindowFullscreen(ud.id);
+    return 0;
+}
+
+fn luaWindowToggleMaximized(L: ?*lua.lua_State) callconv(.c) c_int {
+    const state = L.?;
+    const engine = getEngine(state);
+    const ud = checkWindowUserdata(state, 1);
+    engine.host.toggleWindowMaximized(ud.id);
     return 0;
 }
 

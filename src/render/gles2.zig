@@ -928,11 +928,11 @@ pub const Gles2Renderer = struct {
         }
 
         const eff_op = std.math.clamp(t.anim.current_opacity, 0.0, 1.0);
-        const radius = @min(style.border_radius, @min(ww, wh) * 0.5);
+        const radius: f32 = if (t.maximized) 0.0 else @min(style.border_radius, @min(ww, wh) * 0.5);
         const is_focused = focused_toplevel == t;
 
         // 1. Outer drop shadow.
-        if (eff_op > 0.001 and style.shadow.enabled and style.shadow.range > 0.0 and style.shadow.color.a > 0.001) {
+        if (!t.maximized and eff_op > 0.001 and style.shadow.enabled and style.shadow.range > 0.0 and style.shadow.color.a > 0.001) {
             self.drawShadow(proj, wx, wy, ww, wh, radius, eff_op, style.shadow);
         }
 
@@ -962,7 +962,9 @@ pub const Gles2Renderer = struct {
             const bottom_f: f32 = @floatFromInt(@max(ins.bottom, 0));
             const client_w = @max(1.0, ww - left_f - right_f);
             const client_h = @max(1.0, wh - top_f - bottom_f);
-            const client_radius = @min(radius, @min(client_w, client_h) * 0.5);
+            const min_frame_inset = @min(@min(left_f, right_f), @min(top_f, bottom_f));
+            const raw_client_r = @min(radius, @min(client_w, client_h) * 0.5);
+            const client_radius = if (min_frame_inset > 0.0) @max(0.0, raw_client_r - min_frame_inset) else raw_client_r;
 
             var surface_ctx = SurfaceDrawCtx{
                 .renderer = self,

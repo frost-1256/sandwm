@@ -33,6 +33,11 @@ pub const Toplevel = struct {
     fullscreen: bool = false,
     /// State captured when entering fullscreen, restored when leaving it.
     fullscreen_restore: ?FullscreenRestore = null,
+    /// Maximized windows fill the output's usable area while keeping decorations.
+    maximized: bool = false,
+    /// Geometry and floating flag captured when entering maximize.
+    pre_max_geo: ?layout_types.Rect = null,
+    pre_max_floating: bool = false,
     /// Target rectangle produced by the layout engine.
     target_geo: layout_types.Rect = .{},
     /// Per-window geometry & opacity animation state.
@@ -374,6 +379,8 @@ fn handleMap(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(.c) void {
     if (toplevel.xdg_toplevel.requested.fullscreen and !toplevel.fullscreen) {
         // Some clients request fullscreen before their first commit/map.
         server.setToplevelFullscreen(toplevel, true);
+    } else if (toplevel.xdg_toplevel.requested.maximized and !toplevel.maximized) {
+        server.setToplevelMaximized(toplevel, true);
     }
 
     server.runtime.fireHook(.window_open, toplevel.id);
@@ -459,6 +466,11 @@ fn handleRequestMaximize(listener: ?*c.wl_listener, data: ?*anyopaque) callconv(
     _ = data;
     const toplevel: *Toplevel = @fieldParentPtr("request_maximize", listener.?);
     if (toplevel.xdg_surface.initialized) {
+        toplevel.server.setToplevelMaximized(
+            toplevel,
+            toplevel.xdg_toplevel.requested.maximized,
+        );
+    } else {
         _ = c.wlr_xdg_surface_schedule_configure(toplevel.xdg_surface);
     }
 }

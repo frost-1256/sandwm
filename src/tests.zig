@@ -65,8 +65,10 @@ const MockHost = struct {
     win_focused: bool = true,
     win_floating: bool = false,
     win_fullscreen: bool = false,
+    win_maximized: bool = false,
     win_workspace: u32 = 1,
     toggle_fullscreen_calls: u32 = 0,
+    toggle_maximized_calls: u32 = 0,
     runtime: ?*ConfigRuntime = null,
     spawn_once_calls: u32 = 0,
     spawn_once_seen: [8][128]u8 = undefined,
@@ -117,14 +119,18 @@ const MockHost = struct {
         .isWindowFocused = onIsWindowFocused,
         .isWindowFloating = onIsWindowFloating,
         .isWindowFullscreen = onIsWindowFullscreen,
+        .isWindowMaximized = onIsWindowMaximized,
         .getWindowWorkspace = onGetWindowWorkspace,
         .closeWindow = onCloseWindow,
         .setWindowOpacity = onSetOpacity,
         .setWindowFloating = onSetWindowFloating,
         .setWindowFullscreen = onSetWindowFullscreen,
+        .setWindowMaximized = onSetWindowMaximized,
         .toggleWindowFloating = onToggleWindowFloating,
         .toggleWindowFullscreen = onToggleWindowFullscreen,
+        .toggleWindowMaximized = onToggleWindowMaximized,
         .toggleFullscreen = onToggleFullscreen,
+        .toggleMaximized = onToggleMaximized,
         .log = onLog,
         .setLayout = onSetLayout,
         .cycleLayout = onCycleLayout,
@@ -244,6 +250,11 @@ const MockHost = struct {
         return window_id == self.win_id and self.win_fullscreen;
     }
 
+    fn onIsWindowMaximized(ctx: *anyopaque, window_id: u64) bool {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        return window_id == self.win_id and self.win_maximized;
+    }
+
     fn onGetWindowWorkspace(ctx: *anyopaque, window_id: u64) u32 {
         const self: *MockHost = @ptrCast(@alignCast(ctx));
         if (window_id == self.win_id) return self.win_workspace;
@@ -270,6 +281,11 @@ const MockHost = struct {
         if (window_id == self.win_id) self.win_fullscreen = fullscreen;
     }
 
+    fn onSetWindowMaximized(ctx: *anyopaque, window_id: u64, maximized: bool) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (window_id == self.win_id) self.win_maximized = maximized;
+    }
+
     fn onToggleWindowFloating(ctx: *anyopaque, window_id: u64) void {
         const self: *MockHost = @ptrCast(@alignCast(ctx));
         if (window_id == self.win_id) self.win_floating = !self.win_floating;
@@ -280,10 +296,21 @@ const MockHost = struct {
         if (window_id == self.win_id) self.win_fullscreen = !self.win_fullscreen;
     }
 
+    fn onToggleWindowMaximized(ctx: *anyopaque, window_id: u64) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        if (window_id == self.win_id) self.win_maximized = !self.win_maximized;
+    }
+
     fn onToggleFullscreen(ctx: *anyopaque) void {
         const self: *MockHost = @ptrCast(@alignCast(ctx));
         self.win_fullscreen = !self.win_fullscreen;
         self.toggle_fullscreen_calls += 1;
+    }
+
+    fn onToggleMaximized(ctx: *anyopaque) void {
+        const self: *MockHost = @ptrCast(@alignCast(ctx));
+        self.win_maximized = !self.win_maximized;
+        self.toggle_maximized_calls += 1;
     }
 
     fn onLog(ctx: *anyopaque, level: LogLevel, msg: []const u8) void {
@@ -1793,6 +1820,7 @@ const MockIpcHost = struct {
     last_eval_len: usize = 0,
     active_workspace: u32 = 2,
     fullscreen_calls: u32 = 0,
+    maximize_calls: u32 = 0,
     xwayland_enabled: bool = true,
     xwayland_running: bool = false,
     xwayland_display: ?[]const u8 = null,
@@ -1813,6 +1841,7 @@ const MockIpcHost = struct {
         .collectWindows = onCollectWindows,
         .collectXwayland = onCollectXwayland,
         .toggleFullscreen = onToggleFullscreen,
+        .toggleMaximized = onToggleMaximized,
         .quit = onQuit,
     };
 
@@ -1905,6 +1934,7 @@ const MockIpcHost = struct {
             .title = "term \"one\"",
             .workspace = 1,
             .floating = false,
+            .maximized = false,
             .focused = true,
         });
         try out.append(gpa, .{
@@ -1913,6 +1943,7 @@ const MockIpcHost = struct {
             .title = "video",
             .workspace = 2,
             .floating = true,
+            .maximized = true,
             .focused = false,
         });
     }
@@ -1935,6 +1966,11 @@ const MockIpcHost = struct {
     fn onToggleFullscreen(ctx: *anyopaque) void {
         const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
         self.fullscreen_calls += 1;
+    }
+
+    fn onToggleMaximized(ctx: *anyopaque) void {
+        const self: *MockIpcHost = @ptrCast(@alignCast(ctx));
+        self.maximize_calls += 1;
     }
 };
 
@@ -2090,9 +2126,11 @@ test "14c. IPC workspaces/windows JSON has the waybar-friendly schema" {
     try std.testing.expectEqualStrings("term \"one\"", foot.get("title").?.string);
     try std.testing.expectEqual(@as(i64, 1), foot.get("workspace").?.integer);
     try std.testing.expect(!foot.get("floating").?.bool);
+    try std.testing.expect(!foot.get("maximized").?.bool);
     try std.testing.expect(foot.get("focused").?.bool);
     const mpv = windows.items[1].object;
     try std.testing.expect(mpv.get("floating").?.bool);
+    try std.testing.expect(mpv.get("maximized").?.bool);
     try std.testing.expect(!mpv.get("focused").?.bool);
 }
 
@@ -2428,9 +2466,10 @@ test "17e. sand.setenv sets and unsets environment variables" {
     try std.testing.expect(!host.setenv_has_value);
 }
 
-test "17f. IPC xwayland/fullscreen parse and dispatch" {
+test "17f. IPC xwayland/fullscreen/maximize parse and dispatch" {
     try std.testing.expectEqual(ipc_mod.Command.xwayland, try ipc_mod.parseLine("xwayland"));
     try std.testing.expectEqual(ipc_mod.Command.fullscreen, try ipc_mod.parseLine(" fullscreen \n"));
+    try std.testing.expectEqual(ipc_mod.Command.maximize, try ipc_mod.parseLine(" maximize \n"));
 
     var host = MockIpcHost{};
 
@@ -2477,9 +2516,17 @@ test "17f. IPC xwayland/fullscreen parse and dispatch" {
         try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"ok\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"command\":\"fullscreen\"") != null);
     }
+
+    {
+        const result = try dispatchJson(&host, "maximize");
+        defer result.out.deinit();
+        try std.testing.expectEqual(@as(u32, 1), host.maximize_calls);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.out.items, "\"command\":\"maximize\"") != null);
+    }
 }
 
-test "17g. Lua toggle_fullscreen and window floating/fullscreen helpers" {
+test "17g. Lua toggle_fullscreen, toggle_maximized, and window helpers" {
     var host = MockHost{};
     var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
     defer rt.deinit();
@@ -2487,14 +2534,22 @@ test "17g. Lua toggle_fullscreen and window floating/fullscreen helpers" {
     try rt.loadString("sand.toggle_fullscreen()", "toggle_fs");
     try std.testing.expectEqual(@as(u32, 1), host.toggle_fullscreen_calls);
 
+    try rt.loadString("sand.toggle_maximized()", "toggle_max");
+    try std.testing.expectEqual(@as(u32, 1), host.toggle_maximized_calls);
+    try std.testing.expect(host.win_maximized);
+
     try rt.loadString(
         \\sand.on("window_open", function(win)
         \\  win:set_floating(true)
+        \\  win:set_maximized(false)
+        \\  win:toggle_maximized()
+        \\  assert(win.maximized == true)
         \\  win:set_fullscreen(true)
         \\end)
     , "window_helpers");
     rt.fireHook(.window_open, host.win_id);
     try std.testing.expect(host.win_floating);
+    try std.testing.expect(host.win_maximized);
     try std.testing.expect(host.win_fullscreen);
 }
 
@@ -2733,16 +2788,18 @@ test "19a. sand.register_shader, sand.decoration parsing, and examples/aero7.lua
     );
     try std.testing.expect(rt.config.findShader("glow") != null);
 
-    // Load examples/aero7.lua and verify its configuration.
+    // Load examples/aero7.lua and verify its configuration and Aero shaders.
     try rt.loadFile("examples/aero7.lua");
     try std.testing.expect(rt.config.decoration.enabled);
     try std.testing.expect(rt.config.findShader("aero_glass") != null);
+    try std.testing.expect(rt.config.findShader("aero_button") != null);
+    try std.testing.expect(rt.config.findShader("aero_glyph") != null);
     try std.testing.expectEqualStrings("dwindle", rt.config.layout.default_layout);
     try std.testing.expect(rt.shouldFocusFollowMouse("dwindle", 1, .{}));
     try std.testing.expect(!rt.shouldFocusFollowMouse("master", 1, .{}));
 }
 
-test "19b. decoration insets evaluation: normal vs fullscreen vs error fallback" {
+test "19b. decoration insets evaluation: normal vs fullscreen vs maximized vs error fallback" {
     var host = MockHost{ .active_layout = "stage" };
     var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
     defer rt.deinit();
@@ -2752,14 +2809,24 @@ test "19b. decoration insets evaluation: normal vs fullscreen vs error fallback"
     var state = decoration_mod.DecorationState{};
     defer state.deinit(std.testing.allocator, rt.engine, rt.config_gen);
 
-    const normal_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    const normal_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false, false);
     try std.testing.expectEqual(
         config_mod.Insets{ .top = 28, .right = 6, .bottom = 6, .left = 6 },
         normal_insets,
     );
 
+    // Maximized keeps the titlebar (top > 0) while snapping side/bottom frames to 0.
+    host.win_maximized = true;
+    const max_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false, true);
+    try std.testing.expect(max_insets.top > 0);
+    try std.testing.expectEqual(
+        config_mod.Insets{ .top = 28, .right = 0, .bottom = 0, .left = 0 },
+        max_insets,
+    );
+    host.win_maximized = false;
+
     // Fullscreen disables decoration insets automatically.
-    const fs_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, true);
+    const fs_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, true, false);
     try std.testing.expectEqual(config_mod.Insets{}, fs_insets);
 
     // Lua errors in insets() log an error and fall back safely to zero insets.
@@ -2770,12 +2837,12 @@ test "19b. decoration insets evaluation: normal vs fullscreen vs error fallback"
         \\}
     , "insets_err");
     host.last_error_log_len = 0;
-    const err_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    const err_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false, false);
     try std.testing.expectEqual(config_mod.Insets{}, err_insets);
     try std.testing.expect(host.last_error_log_len > 0);
 }
 
-test "19e. aero7 insets follow layout: dwindle border-only, stage/floating Aero" {
+test "19e. aero7 insets follow layout and maximized state keeps titlebar" {
     var host = MockHost{ .active_layout = "dwindle" };
     var rt = try ConfigRuntime.init(std.testing.allocator, host.hostApi(), LuaJitEngine.create);
     defer rt.deinit();
@@ -2786,13 +2853,19 @@ test "19e. aero7 insets follow layout: dwindle border-only, stage/floating Aero"
     defer state.deinit(std.testing.allocator, rt.engine, rt.config_gen);
 
     // Hyprland-style: dwindle keeps only the GLES2 border, no titlebar.
-    const dwindle_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    const dwindle_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false, false);
     try std.testing.expectEqual(config_mod.Insets{}, dwindle_insets);
+
+    // Maximizing even from dwindle keeps the Aero titlebar (insets.top > 0).
+    host.win_maximized = true;
+    const dwindle_max_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false, true);
+    try std.testing.expect(dwindle_max_insets.top > 0);
+    host.win_maximized = false;
 
     // Stage Manager and free floating both show the Aero Glass titlebar.
     host.active_layout = "stage";
     state.invalidate();
-    const stage_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    const stage_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false, false);
     try std.testing.expectEqual(
         config_mod.Insets{ .top = 28, .right = 6, .bottom = 6, .left = 6 },
         stage_insets,
@@ -2800,14 +2873,14 @@ test "19e. aero7 insets follow layout: dwindle border-only, stage/floating Aero"
 
     host.active_layout = "floating";
     state.invalidate();
-    const floating_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false);
+    const floating_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, false, false, false);
     try std.testing.expectEqual(
         config_mod.Insets{ .top = 28, .right = 6, .bottom = 6, .left = 6 },
         floating_insets,
     );
 
     // The draw callback suppresses the titlebar and caption-button hit regions
-    // in dwindle so the whole client surface stays clickable.
+    // in dwindle (unmaximized) so the whole client surface stays clickable.
     host.active_layout = "dwindle";
     state.invalidate();
     rt.updateDecorationState(
@@ -2816,6 +2889,7 @@ test "19e. aero7 insets follow layout: dwindle border-only, stage/floating Aero"
         host.win_id,
         "Terminal",
         true,
+        false,
         false,
         false,
         800,
@@ -2838,14 +2912,17 @@ test "19e. aero7 insets follow layout: dwindle border-only, stage/floating Aero"
         true,
         false,
         false,
+        false,
         800,
         600,
     );
     try std.testing.expect(state.hits.items.len >= 4);
 
-    // Fullscreen always disables the frame, regardless of the layout.
-    const fs_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, true, true);
+    // Fullscreen always disables the frame, regardless of layout or maximized state.
+    host.win_maximized = true;
+    const fs_insets = rt.updateDecorationInsets(&state, host.win_id, "shell", true, true, true, true);
     try std.testing.expectEqual(config_mod.Insets{}, fs_insets);
+    host.win_maximized = false;
 
     // Mode keybindings: Alt+Shift+S = stage, Alt+Shift+F = floating.
     const alt_shift: u32 =
@@ -2874,6 +2951,7 @@ test "19c. decoration draw() DrawCmd/HitRegion, cache hit, hover diff, on_click,
         .win_focused = true,
         .win_floating = false,
         .win_fullscreen = false,
+        .win_maximized = false,
         .win_workspace = 2,
         .active_layout = "stage",
     };
@@ -2886,66 +2964,97 @@ test "19c. decoration draw() DrawCmd/HitRegion, cache hit, hover diff, on_click,
     defer state.deinit(std.testing.allocator, rt.engine, rt.config_gen);
 
     // First evaluation populates cmds & hits.
-    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, 800, 600);
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, false, 800, 600);
     try std.testing.expectEqual(@as(u64, 1), state.eval_count);
     try std.testing.expect(state.cmds.items.len > 5);
     try std.testing.expect(state.hits.items.len >= 4);
     try std.testing.expect(state.hasBlurCmd() != null);
 
-    var saw_shader = false;
+    var saw_glass_shader = false;
+    var saw_button_shader = false;
+    var saw_glyph_shader = false;
     var saw_text = false;
-    var saw_border = false;
     var saw_line = false;
-    var saw_rect = false;
     for (state.cmds.items) |cmd| {
         switch (cmd) {
-            .shader => |s| if (std.mem.eql(u8, s.name, "aero_glass")) {
-                saw_shader = true;
+            .shader => |s| {
+                if (std.mem.eql(u8, s.name, "aero_glass")) saw_glass_shader = true;
+                if (std.mem.eql(u8, s.name, "aero_button")) saw_button_shader = true;
+                if (std.mem.eql(u8, s.name, "aero_glyph")) saw_glyph_shader = true;
             },
             .text => |t| if (std.mem.eql(u8, t.text, "Terminal")) {
                 saw_text = true;
                 try std.testing.expect(t.shadow);
             },
-            .border => saw_border = true,
             .line => saw_line = true,
-            .rect => saw_rect = true,
-            .blur => {},
+            else => {},
         }
     }
-    try std.testing.expect(saw_shader and saw_text and saw_border and saw_line and saw_rect);
+    try std.testing.expect(saw_glass_shader and saw_button_shader and saw_glyph_shader and saw_text and saw_line);
 
     // Repeated frame with identical cache key MUST NOT call Lua again.
-    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, 800, 600);
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, false, 800, 600);
     try std.testing.expectEqual(@as(u64, 1), state.eval_count);
 
     // Reverse-order hit testing: close button wins over overlapping titlebar.
-    const close_x: f32 = 800.0 - 8.0 - 20.0;
-    const close_hit = state.hitTest(close_x, 12.0) orelse return error.TestUnexpectedResult;
+    const close_hit_x: f32 = 800.0 - 6.0 - 24.0;
+    const max_hit_x: f32 = 800.0 - 6.0 - 49.0 - 1.0 - 13.0;
+    const min_hit_x: f32 = 800.0 - 6.0 - 49.0 - 1.0 - 27.0 - 1.0 - 14.0;
+
+    const close_hit = state.hitTest(close_hit_x, 10.0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("btn_close", close_hit.id);
     const title_hit = state.hitTest(40.0, 12.0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("titlebar", title_hit.id);
     try std.testing.expect(title_hit.drag);
+    try std.testing.expect(title_hit.on_double_click != null);
 
     // Hover state change invalidates cache and changes draw commands.
     const cmd_count_unhovered = state.cmds.items.len;
     try std.testing.expect(state.setHovered(std.testing.allocator, "btn_close"));
-    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, 800, 600);
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, false, 800, 600);
     try std.testing.expectEqual(@as(u64, 2), state.eval_count);
     // Hovering btn_close adds the outer red glow rect in aero7.lua.
     try std.testing.expect(state.cmds.items.len > cmd_count_unhovered);
 
-    // Trigger on_click for float toggle, fullscreen toggle, and close.
-    const float_hit = state.hitTest(close_x - 30.0 - 30.0, 12.0) orelse return error.TestUnexpectedResult;
+    // Trigger on_click for float toggle, maximize toggle, titlebar double-click, and close.
+    const float_hit = state.hitTest(min_hit_x, 10.0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("btn_float", float_hit.id);
     rt.callDecorationCallback(float_hit.on_click.?);
     try std.testing.expect(host.win_floating);
 
-    const max_hit = state.hitTest(close_x - 30.0, 12.0) orelse return error.TestUnexpectedResult;
+    const max_hit = state.hitTest(max_hit_x, 10.0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("btn_max", max_hit.id);
     rt.callDecorationCallback(max_hit.on_click.?);
-    try std.testing.expect(host.win_fullscreen);
+    try std.testing.expect(host.win_maximized);
+    try std.testing.expect(!host.win_fullscreen);
 
-    const close_hit_after = state.hitTest(close_x, 12.0) orelse return error.TestUnexpectedResult;
+    // Maximized state invalidates draw cache and switches aero_glass outer radius to 0
+    // and maximize glyph to restore (type 2.0).
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, true, 1920, 1080);
+    try std.testing.expectEqual(@as(u64, 3), state.eval_count);
+    var saw_zero_radius_glass = false;
+    var saw_restore_glyph = false;
+    for (state.cmds.items) |cmd| {
+        if (cmd == .shader) {
+            const s = cmd.shader;
+            if (std.mem.eql(u8, s.name, "aero_glass") and s.radius == 0.0 and s.params[0] == 28.0) {
+                saw_zero_radius_glass = true;
+            }
+            if (std.mem.eql(u8, s.name, "aero_glyph") and s.params[0] == 2.0) {
+                saw_restore_glyph = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_zero_radius_glass);
+    try std.testing.expect(saw_restore_glyph);
+
+    // Titlebar double-click also toggles maximize (back to false), not fullscreen.
+    const title_hit_max = state.hitTest(40.0, 12.0) orelse return error.TestUnexpectedResult;
+    rt.callDecorationCallback(title_hit_max.on_double_click.?);
+    try std.testing.expect(!host.win_maximized);
+    try std.testing.expect(!host.win_fullscreen);
+
+    const close_hit_after = state.hitTest(1920.0 - 6.0 - 24.0, 10.0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("btn_close", close_hit_after.id);
     rt.callDecorationCallback(close_hit_after.on_click.?);
     try std.testing.expect(host.win_closed);
@@ -2964,7 +3073,7 @@ test "19c. decoration draw() DrawCmd/HitRegion, cache hit, hover diff, on_click,
         \\}
     , "draw_err");
     host.last_error_log_len = 0;
-    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, 500, 400);
+    rt.updateDecorationState(&state, std.testing.allocator, host.win_id, "Terminal", true, false, false, false, 500, 400);
     try std.testing.expectEqual(@as(usize, 0), state.cmds.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.hits.items.len);
     try std.testing.expect(host.last_error_log_len > 0);

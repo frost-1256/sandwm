@@ -27,6 +27,7 @@ pub const WindowInfo = struct {
     title: []const u8,
     workspace: u32,
     floating: bool,
+    maximized: bool = false,
     focused: bool,
 };
 
@@ -66,6 +67,7 @@ pub const Host = struct {
         ) anyerror!void,
         collectXwayland: *const fn (ctx: *anyopaque) XwaylandInfo,
         toggleFullscreen: *const fn (ctx: *anyopaque) void,
+        toggleMaximized: *const fn (ctx: *anyopaque) void,
         quit: *const fn (ctx: *anyopaque) void,
     };
 };
@@ -85,6 +87,7 @@ pub const Command = union(enum) {
     windows,
     xwayland,
     fullscreen,
+    maximize,
     eval: []const u8,
     quit,
 };
@@ -111,6 +114,7 @@ pub fn parseLine(line: []const u8) ParseError!Command {
     if (std.mem.eql(u8, name, "windows")) return .windows;
     if (std.mem.eql(u8, name, "xwayland")) return .xwayland;
     if (std.mem.eql(u8, name, "fullscreen")) return .fullscreen;
+    if (std.mem.eql(u8, name, "maximize")) return .maximize;
     if (std.mem.eql(u8, name, "quit")) return .quit;
 
     if (std.mem.eql(u8, name, "layout")) {
@@ -189,6 +193,10 @@ fn dispatchFallible(
             host.vtable.toggleFullscreen(host.ctx);
             try writer.writeAll("{\"ok\":true,\"command\":\"fullscreen\"}");
         },
+        .maximize => {
+            host.vtable.toggleMaximized(host.ctx);
+            try writer.writeAll("{\"ok\":true,\"command\":\"maximize\"}");
+        },
         .eval => |source| try writeEval(host, gpa, source, writer),
         .quit => {
             try writer.writeAll("{\"ok\":true,\"command\":\"quit\"}");
@@ -205,7 +213,7 @@ fn writeOk(writer: anytype, json: []const u8) !void {
 fn writeParseError(writer: anytype, err: ParseError) !void {
     const message: []const u8 = switch (err) {
         error.EmptyCommand => "empty command",
-        error.UnknownCommand => "unknown command (try: reload, layout, workspace, workspaces, windows, xwayland, fullscreen, eval, quit)",
+        error.UnknownCommand => "unknown command (try: reload, layout, workspace, workspaces, windows, xwayland, fullscreen, maximize, eval, quit)",
         error.MissingArgument => "missing argument",
         error.InvalidWorkspace => "workspace must be an integer between 1 and 9",
     };
@@ -266,10 +274,11 @@ fn writeWindows(host: Host, gpa: std.mem.Allocator, writer: anytype) !void {
         try writer.writeAll(",\"title\":");
         try writeJsonString(writer, win.title);
         try writer.print(
-            ",\"workspace\":{d},\"floating\":{s},\"focused\":{s}}}",
+            ",\"workspace\":{d},\"floating\":{s},\"maximized\":{s},\"focused\":{s}}}",
             .{
                 win.workspace,
                 if (win.floating) "true" else "false",
+                if (win.maximized) "true" else "false",
                 if (win.focused) "true" else "false",
             },
         );

@@ -18,9 +18,10 @@ const usage =
     \\  layout <name|cycle> switch the active workspace layout
     \\  workspace <1-9>     switch the active workspace
     \\  workspaces          JSON: every workspace (id, active, layout, window_count)
-    \\  windows             JSON: managed windows (id, app_id, title, workspace, floating, focused)
+    \\  windows             JSON: managed windows (id, app_id, title, workspace, floating, maximized, focused)
     \\  xwayland            JSON: Xwayland integration state
     \\  fullscreen          toggle fullscreen for the focused window
+    \\  maximize            toggle maximize for the focused window
     \\  eval <lua_code>     evaluate Lua in the running VM and return the result
     \\  quit                cleanly terminate the compositor
     \\
